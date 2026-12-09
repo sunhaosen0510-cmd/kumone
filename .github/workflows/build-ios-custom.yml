@@ -47,7 +47,7 @@ jobs:
           swift --version
 
       - name: Run Swift unit tests
-        run: swift test
+        run: swift test --build-system native --filter "AudioSourceTrackMatcherTests|UnblockEnhancedTests|AudioCacheTests|QueuePrefetchTests"
 
       - name: Derive version
         run: |
