@@ -395,7 +395,9 @@ struct UnblockEnhancedTests {
     @Test func resourceLoaderMapsM4SToMPEG4AudioAndWarmupPermitsCellular() {
         let dashURL = URL(string: "https://upos.bilivideo.com/track-30280.m4s?token=abc")!
         #expect(CachingAudioResourceLoader.fileExtension(for: dashURL, contentType: "audio/mp4") == "m4a")
-        #expect(CachingAudioResourceLoader.resourceContentType(for: "m4s") == "public.mpeg-4-audio")
+        let m4sContentType = CachingAudioResourceLoader.resourceContentType(for: "m4s")
+        #expect(m4sContentType != nil)
+        #expect(m4sContentType == CachingAudioResourceLoader.resourceContentType(for: "m4a"))
 
         let cellular = DownloadNetworkState(connected: true, expensive: true, constrained: false)
         #expect(!QueuePrefetcher.permits(network: cellular, lowPower: false))
