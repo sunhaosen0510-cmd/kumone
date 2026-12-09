@@ -12,6 +12,10 @@ on:
         type: boolean
         required: false
         default: true
+      runner:
+        description: "macOS runner label (macos-26 or xcode-27)"
+        required: false
+        default: "macos-26"
   push:
     branches:
       - main
@@ -30,12 +34,17 @@ env:
 
 jobs:
   build-and-test-ios:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Show Xcode and Swift versions
+        run: |
+          xcodebuild -version
+          swift --version
 
       - name: Run Swift unit tests
         run: swift test
