@@ -1,0 +1,65 @@
+workflows:
+  ios-enhanced-unsigned:
+    name: Kumone Enhanced iOS (Unsigned IPA)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        APP_NAME: "Kumone"
+        VERSION: "0.3.38.1"
+        GITHUB_REPOSITORY: "sunhaosen0510-cmd/kumone"
+    scripts:
+      - name: Show toolchain versions
+        script: |
+          xcodebuild -version
+          swift --version
+      - name: Run KumoneCore unit tests
+        script: |
+          swift test --filter "AudioSourceTrackMatcherTests|UnblockEnhancedTests|AudioCacheTests|QueuePrefetchTests"
+      - name: Build unsigned iOS IPA and SideStore source
+        script: |
+          set -euo pipefail
+          git fetch --unshallow 2>/dev/null || true
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          echo "Building $APP_NAME iOS $VERSION (build $BUILD_NUMBER)"
+
+          mkdir -p dist
+          xcodebuild -workspace ios/KumoneIOS.xcworkspace \
+            -scheme KumoneIOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath /tmp/ios-dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            KUMONE_GITHUB_REPO="$GITHUB_REPOSITORY" \
+            build
+
+          APP="/tmp/ios-dd/Build/Products/Release-iphoneos/KumoneIOS.app"
+          rm -rf /tmp/payload
+          mkdir -p /tmp/payload/Payload
+          cp -R "$APP" /tmp/payload/Payload/
+          (cd /tmp/payload && zip -qry "$CM_BUILD_DIR/dist/$APP_NAME-iOS-$VERSION.ipa" Payload)
+
+          cat <<'EOF' > /tmp/notes.md
+          Kumone 增强版（Enhanced Edition）更新亮点：
+          - 修复网易云 -460 网络风控报错
+          - 酷狗直连支持 FLAC 无损 / 320k / 128k 自动优选，酷我升级多候选避占位
+          - 新增 B 站高码率 DASH 音源与可配置自定义解灰接口
+          - 并发音质优先调度 + 熔断保护 + 自动拦截 60 秒假完整试听片段
+          - Wi-Fi 预加载 VIP/解灰歌曲 + 5G/4G 轻量链接预解析 + 播放起播提速
+          - 播放页实时音质与来源角标 + 菜单一键「切换其他音源重播」
+          EOF
+
+          BUILD_NUMBER="$BUILD_NUMBER" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            bash Scripts/altstore-source.sh "$VERSION" \
+            "dist/$APP_NAME-iOS-$VERSION.ipa" /tmp/notes.md \
+            > dist/altstore.json
+
+          ls -lh dist/
+          cat dist/altstore.json
+    artifacts:
+      - dist/*.ipa
+      - dist/altstore.json
