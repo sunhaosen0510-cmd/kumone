@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum AudioQuality: String, CaseIterable, Identifiable {
+enum AudioQuality: String, CaseIterable, Identifiable, Sendable {
     case standard
     case higher
     case exhigh
@@ -8,6 +8,16 @@ enum AudioQuality: String, CaseIterable, Identifiable {
     case hires
 
     var id: String { rawValue }
+
+    var qualityRank: Int {
+        switch self {
+        case .standard: return 1
+        case .higher: return 2
+        case .exhigh: return 3
+        case .lossless: return 4
+        case .hires: return 5
+        }
+    }
 
     var displayName: String {
         switch self {
@@ -131,6 +141,11 @@ final class SettingsManager: ObservableObject {
         static let fmMode = "settings.fmMode"
         static let unblock = "settings.enableUnblock"
         static let unblockSources = "settings.enabledUnblockSources"
+        static let unblockSourcesMigrationVersion = "settings.unblockSourcesMigrationVersion"
+        static let unblockStrategy = "settings.unblockStrategy"
+        static let showUnblockToast = "settings.showUnblockToast"
+        static let customUnblockURL = "settings.customUnblockURL"
+        static let customUnblockHeaders = "settings.customUnblockHeaders"
         static let autoCheckUpdates = "settings.autoCheckUpdates"
         static let desktopLyrics = "settings.showDesktopLyrics"
         #if os(macOS)
@@ -266,8 +281,43 @@ final class SettingsManager: ObservableObject {
         }
     }
 
+    /// Whether third-party resolution waits briefly for higher-bitrate streams
+    /// or returns the fastest playable stream immediately.
+    @Published var unblockStrategy: UnblockStrategy {
+        didSet { UserDefaults.standard.set(unblockStrategy.rawValue, forKey: Keys.unblockStrategy) }
+    }
+
+    /// Show a top banner whenever a track switches to a third-party audio source.
+    @Published var showUnblockToast: Bool {
+        didSet { UserDefaults.standard.set(showUnblockToast, forKey: Keys.showUnblockToast) }
+    }
+
+    /// Optional custom unblock HTTP endpoint template (`{id}`, `{name}`, `{artist}`, `{br}`).
+    @Published var customUnblockURL: String {
+        didSet { UserDefaults.standard.set(customUnblockURL, forKey: Keys.customUnblockURL) }
+    }
+
+    /// Optional custom HTTP headers (`Key: Value`, one per line) for the custom endpoint.
+    @Published var customUnblockHeaders: String {
+        didSet { UserDefaults.standard.set(customUnblockHeaders, forKey: Keys.customUnblockHeaders) }
+    }
+
     var canResolveUnblockedTracks: Bool {
-        enableUnblock && !enabledAudioSourceIDs.isEmpty
+        guard enableUnblock else { return false }
+        return enabledAudioSourceIDs.contains { source in
+            if source == .custom {
+                return !customUnblockURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            return true
+        }
+    }
+
+    func currentAudioSourceContext() -> AudioSourceResolveContext {
+        AudioSourceResolveContext(
+            preferredQuality: audioQuality,
+            customEndpointURL: customUnblockURL,
+            customEndpointHeaders: CustomAudioSourceProvider.parseHeaderLines(customUnblockHeaders)
+        )
     }
 
     /// Floating desktop lyrics window (LyricsX-style).
@@ -458,10 +508,23 @@ final class SettingsManager: ObservableObject {
         verbatimLyrics = defaults.object(forKey: Keys.verbatimLyrics) as? Bool ?? true
         enableUnblock = defaults.object(forKey: Keys.unblock) as? Bool ?? true
         if let rawSourceIDs = defaults.stringArray(forKey: Keys.unblockSources) {
-            enabledAudioSourceIDs = Set(rawSourceIDs.compactMap(AudioSourceID.init))
+            var loaded = Set(rawSourceIDs.compactMap(AudioSourceID.init))
+            if defaults.integer(forKey: Keys.unblockSourcesMigrationVersion) < 2 {
+                loaded.insert(.bilibili)
+                loaded.insert(.custom)
+                defaults.set(2, forKey: Keys.unblockSourcesMigrationVersion)
+                defaults.set(loaded.map(\.rawValue).sorted(), forKey: Keys.unblockSources)
+            }
+            enabledAudioSourceIDs = loaded
         } else {
             enabledAudioSourceIDs = Set(AudioSourceID.allCases)
+            defaults.set(2, forKey: Keys.unblockSourcesMigrationVersion)
         }
+        unblockStrategy = defaults.string(forKey: Keys.unblockStrategy)
+            .flatMap(UnblockStrategy.init) ?? .qualityFirst
+        showUnblockToast = defaults.object(forKey: Keys.showUnblockToast) as? Bool ?? false
+        customUnblockURL = defaults.string(forKey: Keys.customUnblockURL) ?? ""
+        customUnblockHeaders = defaults.string(forKey: Keys.customUnblockHeaders) ?? ""
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         #if os(macOS)

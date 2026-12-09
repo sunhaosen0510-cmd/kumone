@@ -48,6 +48,7 @@ struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openDestination) private var openDestination
+    @State private var isTestingCustomSource = false
     #if os(macOS)
     @AppStorage(SettingsManager.Keys.menuBarPlayer) private var showMenuBarPlayer = false
     @State private var navigationPath: [SettingsPage] = []
@@ -95,7 +96,7 @@ struct SettingsView: View {
                         Text(quality.displayName).tag(quality)
                     }
                 }
-                Text("无损与 Hi-Res 需要黑胶 VIP，未开通时自动回落到可用音质")
+                Text("无损与 Hi-Res 需要黑胶 VIP；开启灰色歌曲解锁后，第三方音源也会尽量按所选音质优先匹配无损或 320k")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 #if os(iOS)
@@ -133,6 +134,68 @@ struct SettingsView: View {
                                 }
                             }
                         ))
+                    }
+                    Picker("匹配策略", selection: $settings.unblockStrategy) {
+                        ForEach(UnblockStrategy.allCases) { strategy in
+                            Text(strategy.displayName).tag(strategy)
+                        }
+                    }
+                    Text("音质优先会短暂等待（最多约 1.5 秒）以优先获取 FLAC/320k；极速起播则按最快返回直接播放")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Toggle("切歌时弹窗提示第三方音源", isOn: $settings.showUnblockToast)
+                    Text("关闭后仅在播放界面静默显示音质与音源角标，减少顶部弹窗打扰")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if settings.enabledAudioSourceIDs.contains(.custom) {
+                        TextField("自定义接口 URL（留空自动跳过）", text: $settings.customUnblockURL)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            #endif
+                        Text("支持 {id}、{name}、{artist}、{br} 占位符，兼容自建 UnblockNeteaseMusic 或返回 url 字段的 JSON 接口")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("可选请求头（每行一条，如 Authorization: Bearer ...）", text: $settings.customUnblockHeaders, axis: .vertical)
+                            .lineLimit(1...3)
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            #endif
+                        if !settings.customUnblockURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button {
+                                guard !isTestingCustomSource else { return }
+                                isTestingCustomSource = true
+                                let url = settings.customUnblockURL
+                                let headers = CustomAudioSourceProvider.parseHeaderLines(settings.customUnblockHeaders)
+                                Task {
+                                    let result = await CustomAudioSourceProvider.testConnection(
+                                        urlTemplate: url,
+                                        headers: headers
+                                    )
+                                    await MainActor.run {
+                                        isTestingCustomSource = false
+                                        switch result {
+                                        case .success(let message):
+                                            ToastCenter.shared.show(message)
+                                        case .failure(let error):
+                                            ToastCenter.shared.show(String(localized: "自定义接口测试失败：\(error.localizedDescription)"))
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack {
+                                    Label("测试自定义接口", systemImage: "network")
+                                    if isTestingCustomSource {
+                                        Spacer()
+                                        ProgressView()
+                                    }
+                                }
+                            }
+                            .disabled(isTestingCustomSource)
+                        }
                     }
                 } header: {
                     Text("音源")

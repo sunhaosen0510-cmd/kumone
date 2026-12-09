@@ -118,6 +118,7 @@ final class CachingAudioResourceLoader: NSObject {
     private let source: AudioCacheSource
     private let maximumCacheSizeMB: Int
     private let cache: AudioCache
+    private let requestHeaders: [String: String]
     private let delegateQueue: OperationQueue
     private let resourceLoaderQueue: DispatchQueue
     private var session: URLSession!
@@ -220,7 +221,8 @@ final class CachingAudioResourceLoader: NSObject {
         source: AudioCacheSource,
         maximumCacheSizeMB: Int,
         cache: AudioCache = .shared,
-        sessionConfiguration: URLSessionConfiguration = .default
+        sessionConfiguration: URLSessionConfiguration = .default,
+        requestHeaders: [String: String] = [:]
     ) throws {
         self.remoteURL = remoteURL
         self.trackID = trackID
@@ -229,6 +231,7 @@ final class CachingAudioResourceLoader: NSObject {
         self.source = source
         self.maximumCacheSizeMB = maximumCacheSizeMB
         self.cache = cache
+        self.requestHeaders = requestHeaders
 
         var components = URLComponents(url: remoteURL, resolvingAgainstBaseURL: false)
         components?.scheme = "kumone-cache"
@@ -357,6 +360,7 @@ final class CachingAudioResourceLoader: NSObject {
         }
         var request = URLRequest(url: remoteURL)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        applyCustomHeaders(to: &request)
         let rangeValue: String
         if pending.requestsAllDataToEnd {
             rangeValue = "bytes=\(pending.requestedOffset)-"
@@ -388,6 +392,7 @@ final class CachingAudioResourceLoader: NSObject {
     private func startNetworkRequest(for scheduledRange: ByteRangePlanner.ScheduledRange) {
         var request = URLRequest(url: remoteURL)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        applyCustomHeaders(to: &request)
         request.setValue(
             "bytes=\(scheduledRange.range.lowerBound)-\(scheduledRange.range.upperBound - 1)",
             forHTTPHeaderField: "Range"
@@ -405,6 +410,7 @@ final class CachingAudioResourceLoader: NSObject {
         let range = pending.deliveredOffset..<pendingRange.upperBound
         var request = URLRequest(url: remoteURL)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        applyCustomHeaders(to: &request)
         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
         let task = session.dataTask(with: request)
         let networkTask = NetworkTask(range: range, directPendingRequestID: id)
@@ -412,6 +418,12 @@ final class CachingAudioResourceLoader: NSObject {
         pending.directTaskIdentifier = task.taskIdentifier
         pendingTasks[task.taskIdentifier] = networkTask
         task.resume()
+    }
+
+    private func applyCustomHeaders(to request: inout URLRequest) {
+        for (field, value) in requestHeaders {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
     }
 
     private func respondWithCachedData(to pending: PendingRequest) {
@@ -750,7 +762,8 @@ final class CachingAudioResourceLoader: NSObject {
     }
 
     private func redirectToRemoteAsset(_ loadingRequest: AVAssetResourceLoadingRequest) {
-        let redirectRequest = URLRequest(url: remoteURL)
+        var redirectRequest = URLRequest(url: remoteURL)
+        applyCustomHeaders(to: &redirectRequest)
         guard let redirectResponse = HTTPURLResponse(
             url: loadingRequest.request.url ?? assetURL,
             statusCode: 302,
@@ -1072,6 +1085,9 @@ final class CachingAudioResourceLoader: NSObject {
 
     static func fileExtension(for url: URL, contentType: String?) -> String? {
         let pathExtension = url.pathExtension.lowercased()
+        if pathExtension == "m4s" {
+            return "m4a"
+        }
         if !pathExtension.isEmpty,
            pathExtension.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }),
            pathExtension.count <= 10 {
@@ -1082,7 +1098,7 @@ final class CachingAudioResourceLoader: NSObject {
             .first?.lowercased()
         switch normalizedContentType {
         case "audio/mpeg", "audio/mp3": return "mp3"
-        case "audio/mp4", "audio/x-m4a": return "m4a"
+        case "audio/mp4", "audio/x-m4a", "video/mp4": return "m4a"
         case "audio/aac": return "aac"
         case "audio/flac", "audio/x-flac": return "flac"
         case "audio/ogg": return "ogg"
@@ -1091,7 +1107,8 @@ final class CachingAudioResourceLoader: NSObject {
     }
 
     static func resourceContentType(for fileExtension: String) -> String? {
-        guard let type = UTType(filenameExtension: fileExtension),
+        let normalized = fileExtension.lowercased() == "m4s" ? "m4a" : fileExtension
+        guard let type = UTType(filenameExtension: normalized),
               !type.isDynamic,
               type.conforms(to: .audio) else { return nil }
         return type.identifier

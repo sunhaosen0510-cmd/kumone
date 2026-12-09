@@ -1,7 +1,7 @@
 import Foundation
 import os.log
 
-enum AudioSourceError: LocalizedError {
+enum AudioSourceError: LocalizedError, Sendable {
     case invalidURL
     case invalidResponse
     case httpStatus(Int)
@@ -17,7 +17,7 @@ enum AudioSourceError: LocalizedError {
     }
 }
 
-struct AudioSourceClient {
+struct AudioSourceClient: Sendable {
     static let shared = AudioSourceClient()
 
     private static let log = Logger(subsystem: "sb.moe.kumone", category: "audio-source")
@@ -34,8 +34,9 @@ struct AudioSourceClient {
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForRequest = 10
-        configuration.timeoutIntervalForResource = 10
+        configuration.httpMaximumConnectionsPerHost = 6
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 12
         self.session = URLSession(configuration: configuration)
     }
 
@@ -43,21 +44,54 @@ struct AudioSourceClient {
         from urlString: String,
         source: AudioSourceID,
         operation: String,
-        userAgent: String = "Mozilla/5.0"
+        userAgent: String = "Mozilla/5.0",
+        headers: [String: String] = [:],
+        timeoutInterval: TimeInterval = 8
     ) async throws -> Data {
         guard let url = URL(string: urlString) else { throw AudioSourceError.invalidURL }
-        return try await data(from: url, source: source, operation: operation, userAgent: userAgent)
+        return try await data(
+            from: url,
+            source: source,
+            operation: operation,
+            userAgent: userAgent,
+            headers: headers,
+            timeoutInterval: timeoutInterval
+        )
     }
 
     func data(
         from url: URL,
         source: AudioSourceID,
         operation: String,
-        userAgent: String = "Mozilla/5.0"
+        userAgent: String = "Mozilla/5.0",
+        headers: [String: String] = [:],
+        timeoutInterval: TimeInterval = 8
     ) async throws -> Data {
+        let (data, _) = try await response(
+            from: url,
+            source: source,
+            operation: operation,
+            userAgent: userAgent,
+            headers: headers,
+            timeoutInterval: timeoutInterval
+        )
+        return data
+    }
+
+    func response(
+        from url: URL,
+        source: AudioSourceID,
+        operation: String,
+        userAgent: String = "Mozilla/5.0",
+        headers: [String: String] = [:],
+        timeoutInterval: TimeInterval = 8
+    ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 10
+        request.timeoutInterval = timeoutInterval
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
         return try await execute(request, source: source, operation: operation)
     }
 
@@ -65,7 +99,7 @@ struct AudioSourceClient {
         _ request: URLRequest,
         source: AudioSourceID,
         operation: String
-    ) async throws -> Data {
+    ) async throws -> (Data, HTTPURLResponse) {
         let startedAt = Date()
         do {
             let (data, response) = try await session.data(for: request)
@@ -83,7 +117,7 @@ struct AudioSourceClient {
                 )
                 throw AudioSourceError.httpStatus(httpResponse.statusCode)
             }
-            return data
+            return (data, httpResponse)
         } catch let error as AudioSourceError {
             throw error
         } catch let error as URLError {

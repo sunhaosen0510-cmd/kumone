@@ -294,6 +294,16 @@ actor AudioCache {
         })
     }
 
+    func remove(trackID: Int) throws {
+        guard let entry = try loadEntry(trackID: trackID) else { return }
+        if leases.values.contains(entry.fileURL) {
+            clearAfterRelease.insert(entry.fileURL)
+            try removeFileIfPresent(at: metadataURL(for: trackID))
+        } else {
+            try removeEntry(entry)
+        }
+    }
+
     func clear() throws {
         let entries = try completedEntries()
         for entry in entries {

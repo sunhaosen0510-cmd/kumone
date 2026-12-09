@@ -14,13 +14,32 @@ struct QueuePrefetchRequest: Equatable {
     }
 }
 
-/// Where one upcoming song can be fetched from, as the song URL API answers.
-struct QueuePrefetchSource {
+/// Where one upcoming song can be fetched from, as the song URL API or an
+/// unblock audio source answers.
+struct QueuePrefetchSource: Sendable {
     let url: URL
     let servedQuality: String?
     /// Zero when the server did not say.
     let byteCount: Int64
     let fileExtension: String?
+    let source: AudioCacheSource
+    let headers: [String: String]
+
+    init(
+        url: URL,
+        servedQuality: String?,
+        byteCount: Int64,
+        fileExtension: String?,
+        source: AudioCacheSource = .origin,
+        headers: [String: String] = [:]
+    ) {
+        self.url = url
+        self.servedQuality = servedQuality
+        self.byteCount = byteCount
+        self.fileExtension = fileExtension
+        self.source = source
+        self.headers = headers
+    }
 }
 
 /// Fills the song cache with the next few songs while the network is free, so
@@ -30,9 +49,11 @@ struct QueuePrefetchSource {
 @MainActor
 final class QueuePrefetcher {
     typealias Resolver = (Track, String) async throws -> QueuePrefetchSource?
+    typealias UnblockResolver = (Track, String) async -> QueuePrefetchSource?
     typealias Downloader = (URLRequest) async throws -> (URL, URLResponse)
     private let cache: AudioCache
     private let resolver: Resolver
+    private let unblockResolver: UnblockResolver?
     private let download: Downloader
     private let cacheLimitMB: () async -> Int
     private let isDownloaded: @MainActor (Int) -> Bool
@@ -51,6 +72,7 @@ final class QueuePrefetcher {
          cacheLimitMB: @escaping () async -> Int = { await SettingsManager.shared.effectiveAudioCacheSizeMB() },
          isDownloaded: @escaping @MainActor (Int) -> Bool = { DownloadManager.shared.isDownloaded(trackID: $0) },
          resolver: @escaping Resolver = QueuePrefetcher.resolveSongURL,
+         unblockResolver: UnblockResolver? = QueuePrefetcher.resolveUnblockedSongURL,
          download: @escaping Downloader = { try await URLSession.shared.download(for: $0) },
          completion: @escaping (Track, String?) async -> Void = QueuePrefetcher.keepPlaybackData) {
         self.cache = cache
@@ -58,6 +80,7 @@ final class QueuePrefetcher {
         self.cacheLimitMB = cacheLimitMB
         self.isDownloaded = isDownloaded
         self.resolver = resolver
+        self.unblockResolver = unblockResolver
         self.download = download
         self.completion = completion
     }
@@ -66,6 +89,12 @@ final class QueuePrefetcher {
     /// cache ahead of time.
     nonisolated static func permits(network: DownloadNetworkState, lowPower: Bool) -> Bool {
         network.connected && !network.expensive && !network.constrained && !lowPower
+    }
+
+    /// Lightweight URL-only pre-resolution is safe on metered cellular networks
+    /// because it transfers only small JSON responses (no audio bytes).
+    nonisolated static func permitsURLWarmup(network: DownloadNetworkState, lowPower: Bool) -> Bool {
+        network.connected && !lowPower
     }
 
     func update(_ next: QueuePrefetchRequest?) {
@@ -121,7 +150,12 @@ final class QueuePrefetcher {
                     continue
                 }
                 guard isCurrent(ticket) else { return }
-                guard let source = try await resolver(track, request.quality) else { continue }
+                var resolvedSource = try await resolver(track, request.quality)
+                if resolvedSource == nil, request.allowsUnblock, let unblockResolver {
+                    guard isCurrent(ticket) else { return }
+                    resolvedSource = await unblockResolver(track, request.quality)
+                }
+                guard let source = resolvedSource else { continue }
                 guard isCurrent(ticket) else { return }
                 guard !pendingDownloadTrackIDs.contains(track.id) else { visitedTrackIDs.remove(track.id); continue }
                 let limitMB = await cacheLimitMB()
@@ -152,6 +186,9 @@ final class QueuePrefetcher {
         var urlRequest = URLRequest(url: CDNHost.preferred(for: source.url))
         urlRequest.allowsExpensiveNetworkAccess = false
         urlRequest.allowsConstrainedNetworkAccess = false
+        for (field, value) in source.headers {
+            urlRequest.setValue(value, forHTTPHeaderField: field)
+        }
         let (temporary, response) = try await downloadWithFailover(urlRequest, ticket: ticket)
         let fileManager = FileManager.default
         var kept = false
@@ -161,12 +198,15 @@ final class QueuePrefetcher {
         guard let http, (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
         let byteCount = Int64((try? temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         guard byteCount > 0 else { throw URLError(.zeroByteResource) }
+        if source.source.requiresUnblockEnabled, byteCount == KuwoAudioSourceProvider.placeholderByteCount {
+            return nil
+        }
         guard CachingAudioResourceLoader.canCache(contentLength: byteCount, maximumSizeMB: limitMB) else { return nil }
         let contentType = http.mimeType ?? http.value(forHTTPHeaderField: "Content-Type")
         guard let fileExtension = source.fileExtension.flatMap({ Self.sanitized($0) })
             ?? CachingAudioResourceLoader.fileExtension(for: source.url, contentType: contentType) else { return nil }
         let session = try await cache.beginWrite(trackID: track.id, requestedQuality: quality, servedQuality: source.servedQuality,
-                                                 source: .origin, fileExtension: fileExtension, maximumSizeMB: limitMB)
+                                                 source: source.source, fileExtension: fileExtension, maximumSizeMB: limitMB)
         do {
             try fileManager.removeItem(at: session.partialFileURL)
             try fileManager.moveItem(at: temporary, to: session.partialFileURL)
@@ -204,18 +244,53 @@ final class QueuePrefetcher {
     }
 
     private static func sanitized(_ fileExtension: String) -> String? {
-        let value = fileExtension.lowercased()
-        guard !value.isEmpty, value.count <= 10, value.unicodeScalars.allSatisfy(CharacterSet.alphanumerics.contains) else { return nil }
-        return CachingAudioResourceLoader.resourceContentType(for: value) == nil ? nil : value
+        let normalized = fileExtension.lowercased() == "m4s" ? "m4a" : fileExtension.lowercased()
+        guard !normalized.isEmpty, normalized.count <= 10, normalized.unicodeScalars.allSatisfy(CharacterSet.alphanumerics.contains) else { return nil }
+        return CachingAudioResourceLoader.resourceContentType(for: normalized) == nil ? nil : normalized
     }
 
-    /// The service's own file at the chosen quality. Trials and songs it refuses
-    /// are left to playback, which knows how to fall back.
+    /// The service's own file at the chosen quality. Known VIP / no-copyright
+    /// songs for non-VIP accounts skip straight to `resolveUnblockedSongURL`.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
+        let skipOfficialForNonVIP = await MainActor.run {
+            AccountStore.shared.vipType == 0 && !track.isCloud && (track.fee == 1 || track.noCopyright)
+        }
+        if skipOfficialForNonVIP {
+            return nil
+        }
         guard let data = try await MusicAPI.songURLRetrying(ids: [track.id], level: quality).first,
               data.freeTrialInfo == nil, let string = data.url,
               let url = URL(string: string.replacingOccurrences(of: "http://", with: "https://")) else { return nil }
         return .init(url: url, servedQuality: data.level, byteCount: Int64(max(data.size, 0)), fileExtension: data.type)
+    }
+
+    /// Pre-resolves upcoming VIP or unavailable tracks via third-party audio
+    /// sources so switching tracks on Wi-Fi plays instantaneously from cache.
+    static func resolveUnblockedSongURL(track: Track, quality: String) async -> QueuePrefetchSource? {
+        let (enabledSources, context, strategy) = await MainActor.run {
+            (
+                SettingsManager.shared.enabledAudioSourceIDs,
+                SettingsManager.shared.currentAudioSourceContext(),
+                SettingsManager.shared.unblockStrategy
+            )
+        }
+        guard !enabledSources.isEmpty else { return nil }
+        let resolution = await UnblockService.resolve(
+            track,
+            enabledSources: enabledSources,
+            excluding: [],
+            context: context,
+            strategy: strategy
+        )
+        guard let unblocked = resolution.source else { return nil }
+        return QueuePrefetchSource(
+            url: unblocked.url,
+            servedQuality: unblocked.qualityLevel,
+            byteCount: max(unblocked.byteCount ?? 0, 0),
+            fileExtension: unblocked.fileExtension,
+            source: .unblock(unblocked.displayName),
+            headers: unblocked.headers
+        )
     }
 
     /// The words and artwork a cached song shows offline, like a download.

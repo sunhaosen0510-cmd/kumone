@@ -210,14 +210,10 @@ struct PlayerBar: View {
 
     private func optionsSection(compact: Bool) -> some View {
         HStack(spacing: 4) {
-            if !compact, let level = player.servedQuality,
-               let quality = AudioQuality(rawValue: level) {
-                QualityTag(text: quality.badge)
+            if !compact, let badge = player.playbackQualityBadge {
+                QualityTag(text: badge)
                     .padding(.trailing, 2)
-            } else if !compact, player.unblockSource != nil {
-                QualityTag(text: String(localized: "音源"))
-                    .padding(.trailing, 2)
-                    .help("来自 \(player.unblockSource ?? "")")
+                    .help(player.unblockSource.map { "来自 \($0)" } ?? "")
             }
             PlayerIconButton(
                 icon: "quote.bubble", size: 13,

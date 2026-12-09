@@ -1797,12 +1797,24 @@ private struct CompactTrackHeader: View {
                     }
                 }
                 if let track = player.currentTrack {
-                    NowPlayingTrackDestinationLinks(
-                        track: track,
-                        font: .subheadline,
-                        color: .white.opacity(0.62),
-                        onOpenDestination: onOpenDestination
-                    )
+                    HStack(spacing: 6) {
+                        NowPlayingTrackDestinationLinks(
+                            track: track,
+                            font: .subheadline,
+                            color: .white.opacity(0.62),
+                            onOpenDestination: onOpenDestination
+                        )
+                        if let badge = player.playbackQualityBadge {
+                            Text(badge)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.white.opacity(0.16), in: Capsule())
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1830,6 +1842,14 @@ private struct CompactTrackHeader: View {
                     .accessibilityIdentifier("immersiveFavoriteButton")
 
                     Menu {
+                        if player.canSwitchUnblockSource {
+                            Button {
+                                player.switchToNextUnblockSource()
+                            } label: {
+                                Label("切换其他音源重播", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            Divider()
+                        }
                         TrackDownloadActions(track: track, showsIcons: true)
                         TrackBlacklistMenu(track: track, showsIcons: true)
                         SongCommentsMenuButton(track: track, showsIcons: true) {
@@ -2641,12 +2661,24 @@ private struct MinimalTrackInfoRow: View {
                 }
             }
             if let track = player.currentTrack {
-                NowPlayingTrackDestinationLinks(
-                    track: track,
-                    font: .footnote,
-                    color: .white.opacity(0.62),
-                    onOpenDestination: onOpenDestination
-                )
+                HStack(spacing: 6) {
+                    NowPlayingTrackDestinationLinks(
+                        track: track,
+                        font: .footnote,
+                        color: .white.opacity(0.62),
+                        onOpenDestination: onOpenDestination
+                    )
+                    if let badge = player.playbackQualityBadge {
+                        Text(badge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.white.opacity(0.16), in: Capsule())
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                }
             }
         }
         .multilineTextAlignment(textAlignment)
@@ -2671,6 +2703,14 @@ private struct MinimalTrackInfoRow: View {
 
     private func moreMenu(for track: Track) -> some View {
         Menu {
+            if player.canSwitchUnblockSource {
+                Button {
+                    player.switchToNextUnblockSource()
+                } label: {
+                    Label("切换其他音源重播", systemImage: "arrow.triangle.2.circlepath")
+                }
+                Divider()
+            }
             TrackDownloadActions(track: track, showsIcons: true)
             TrackBlacklistMenu(track: track, showsIcons: true)
             SongCommentsMenuButton(track: track, showsIcons: true) {

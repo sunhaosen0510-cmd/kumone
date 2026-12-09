@@ -143,7 +143,30 @@ final class PlayerService: ObservableObject {
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var servedQuality: String?
     @Published private(set) var unblockSource: String?
+    @Published private(set) var unblockBitrateKbps: Int?
     @Published private(set) var isTrial = false
+
+    var playbackQualityBadge: String? {
+        guard servedQuality != nil || unblockSource != nil else { return nil }
+        return ResolvedAudioSource.badgeText(
+            servedQuality: servedQuality,
+            unblockSource: unblockSource,
+            bitrateKbps: unblockBitrateKbps
+        )
+    }
+
+    var canSwitchUnblockSource: Bool {
+        currentTrack != nil && SettingsManager.shared.canResolveUnblockedTracks
+    }
+
+    func switchToNextUnblockSource() {
+        guard let track = currentTrack else { return }
+        let resumeAt = progress > 3 ? progress : 0
+        Task {
+            await UnblockService.invalidateCache(trackID: track.id)
+            startPlaying(track, resumeAt: resumeAt)
+        }
+    }
     let clock = PlaybackClock()
     let lyricsCursor = LyricsCursor()
     let sleepTimer = SleepTimer()
@@ -1025,6 +1048,7 @@ final class PlayerService: ObservableObject {
         duration = track.duration
         servedQuality = nil
         unblockSource = nil
+        unblockBitrateKbps = nil
         isTrial = false
         lyrics = nil
         currentLyricLRC = nil
@@ -1055,6 +1079,7 @@ final class PlayerService: ObservableObject {
         let key: EngineAudioCache.Key
         let level: String?
         let unblockSource: String?
+        let unblockBitrateKbps: Int?
         let isTrial: Bool
         let durationMS: Int?
     }
@@ -1085,13 +1110,16 @@ final class PlayerService: ObservableObject {
         guard !Task.isCancelled else { return nil }
         var url: URL?
         var unblock: String?
+        var unblockLevel: String?
+        var unblockBitrate: Int?
+        var unblockExt: String?
         if let urlString = data?.url {
             url = URL(string: urlString.replacingOccurrences(of: "http://", with: "https://"))
         }
         // The service refused — try third-party sources (unblock-style).
         // #104 made the source list configurable; resolve through the enabled
         // sources (single-shot here, so nothing is excluded).
-        if url == nil || data?.freeTrialInfo != nil, SettingsManager.shared.enableUnblock {
+        if url == nil || data?.freeTrialInfo != nil, SettingsManager.shared.canResolveUnblockedTracks {
             let resolution = await UnblockService.resolve(
                 track,
                 enabledSources: SettingsManager.shared.enabledAudioSourceIDs,
@@ -1100,18 +1128,24 @@ final class PlayerService: ObservableObject {
             if let unblocked = resolution.source {
                 url = unblocked.url
                 unblock = unblocked.displayName
+                unblockLevel = unblocked.qualityLevel
+                unblockBitrate = unblocked.bitrateKbps
+                unblockExt = unblocked.fileExtension
                 data = nil
             }
         }
         guard !Task.isCancelled, let url else { return nil }
-        let ext = url.pathExtension.isEmpty ? "mp3" : url.pathExtension.lowercased()
+        let rawExt = unblockExt ?? (url.pathExtension.isEmpty ? "mp3" : url.pathExtension.lowercased())
+        let ext = rawExt == "m4s" ? "m4a" : rawExt
+        let resolvedLevel = data?.level ?? unblockLevel
         return ResolvedSource(
             url: url,
-            key: EngineAudioCache.Key(trackID: track.id, level: data?.level ?? quality,
+            key: EngineAudioCache.Key(trackID: track.id, level: resolvedLevel ?? quality,
                                 source: unblock.map { "unblock:\($0)" } ?? Upstream.tag,
                                 fileExtension: ext),
-            level: data?.level,
+            level: resolvedLevel,
             unblockSource: unblock,
+            unblockBitrateKbps: unblockBitrate,
             isTrial: data?.freeTrialInfo != nil,
             durationMS: data?.time)
     }
@@ -1167,7 +1201,8 @@ final class PlayerService: ObservableObject {
             + (resolved.isTrial ? "trial " : ""))
         scheduleAudioUnitReadback()
         unblockSource = resolved.unblockSource
-        if let source = resolved.unblockSource {
+        unblockBitrateKbps = resolved.unblockBitrateKbps
+        if let source = resolved.unblockSource, SettingsManager.shared.showUnblockToast {
             ToastCenter.shared.show(String(localized: "已使用第三方音源：\(source)"))
         }
         if resolved.isTrial {

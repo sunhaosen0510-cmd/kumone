@@ -11,14 +11,26 @@ enum ReleaseChecker {
         let ipaURL: URL?
     }
 
-    static let releasesPage = URL(string: "https://github.com/missuo/kumone/releases/latest")!
+    static var repositorySlug: String {
+        if let configured = Bundle.main.infoDictionary?["KumoneGitHubRepository"] as? String {
+            let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.contains("$"), trimmed.contains("/") {
+                return trimmed
+            }
+        }
+        return "sunhaosen0510-cmd/kumone"
+    }
+
+    static var releasesPage: URL {
+        URL(string: "https://github.com/\(repositorySlug)/releases/latest")!
+    }
 
     static var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
     }
 
     static func latest() async throws -> Release {
-        var request = URLRequest(url: URL(string: "https://api.github.com/repos/missuo/kumone/releases/latest")!)
+        var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(repositorySlug)/releases/latest")!)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
         let (data, _) = try await URLSession.shared.data(for: request)

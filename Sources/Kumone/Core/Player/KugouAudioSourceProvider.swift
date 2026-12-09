@@ -11,57 +11,219 @@ struct KugouAudioSourceProvider: AudioSourceProvider {
         self.httpClient = httpClient
     }
 
-    func resolve(track: Track) async throws -> ResolvedAudioSource? {
+    func resolve(track: Track, context: AudioSourceResolveContext) async throws -> ResolvedAudioSource? {
         let query = AudioSourceTrackMatcher.keyword(for: track)
             .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        let searchURL = "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=\(query)&page=1&pagesize=10"
+        let searchURL = "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=\(query)&page=1&pagesize=15"
         let data = try await httpClient.data(
             from: searchURL,
             source: id,
-            operation: "search"
+            operation: "search",
+            timeoutInterval: 6
         )
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let dataObject = object["data"] as? [String: Any],
               let info = dataObject["info"] as? [[String: Any]]
         else { throw AudioSourceProviderError.invalidResponse }
 
-        let matches = info.prefix(5).compactMap { item -> Song? in
-            guard let hash = item["hash"] as? String,
-                  let title = item["songname"] as? String,
+        let wantsLossless = context.preferredQuality.qualityRank >= AudioQuality.lossless.qualityRank
+        let wantsHigh = context.preferredQuality.qualityRank >= AudioQuality.higher.qualityRank
+
+        let candidates = info.compactMap { item -> Candidate? in
+            guard let title = item["songname"] as? String,
                   let artist = item["singername"] as? String,
                   let duration = item["duration"] as? Int,
-                  AudioSourceTrackMatcher.matches(
+                  let baseScore = AudioSourceTrackMatcher.score(
                     track: track,
                     title: title,
                     artist: artist,
-                    durationMS: duration * 1_000
+                    durationMS: duration * 1_000,
+                    maxDurationDeltaMS: 8_000
                   )
             else { return nil }
+
+            let sqHash = Self.nonEmptyHash(item["sqhash"] as? String)
+            let highHash = Self.nonEmptyHash(item["320hash"] as? String)
+            let stdHash = Self.nonEmptyHash(item["hash"] as? String)
+            let hashes = Self.orderedHashes(
+                sqHash: sqHash,
+                highHash: highHash,
+                standardHash: stdHash,
+                preferredQuality: context.preferredQuality
+            )
+            guard !hashes.isEmpty else { return nil }
+
             let albumID = (item["album_id"] as? String) ?? String(item["album_id"] as? Int ?? 0)
-            return Song(hash: hash, albumID: albumID)
+            var totalScore = baseScore
+            if wantsLossless, sqHash != nil { totalScore += 15 }
+            if wantsHigh, highHash != nil { totalScore += 8 }
+
+            return Candidate(
+                hashes: hashes,
+                albumID: albumID,
+                durationMS: duration * 1_000,
+                score: totalScore
+            )
         }
-        guard let match = matches.first else { return nil }
+        .sorted { $0.score > $1.score }
 
-        let key = Insecure.MD5.hash(data: Data("\(match.hash)kgcloudv2".utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
-        let streamURL = "https://trackercdn.kugou.com/i/v2/?key=\(key)&hash=\(match.hash)"
-            + "&appid=1005&pid=2&cmd=25&behavior=play&album_id=\(match.albumID)"
-        let streamData = try await httpClient.data(
-            from: streamURL,
-            source: id,
-            operation: "resolve-stream"
-        )
-        guard let object = try JSONSerialization.jsonObject(with: streamData) as? [String: Any],
-              let urlString = (object["url"] as? [String])?.first,
-              let url = URL(string: urlString)
-        else { throw AudioSourceProviderError.invalidResponse }
-
-        return ResolvedAudioSource(id: id, displayName: displayName, url: url)
+        for candidate in candidates.prefix(6) {
+            guard !Task.isCancelled else { return nil }
+            if let resolved = await resolveBestHash(for: candidate, track: track) {
+                return resolved
+            }
+        }
+        return nil
     }
 
-    private struct Song {
+    /// Probes the candidate's ordered quality hashes concurrently (at most 3 fast
+    /// requests over keep-alive) and returns the highest-quality valid full stream.
+    private func resolveBestHash(for candidate: Candidate, track: Track) async -> ResolvedAudioSource? {
+        if candidate.hashes.count == 1, let only = candidate.hashes.first {
+            return await resolveStream(hashSpec: only, albumID: candidate.albumID, track: track)
+        }
+
+        return await withTaskGroup(of: (Int, ResolvedAudioSource?).self) { group in
+            for (index, hashSpec) in candidate.hashes.enumerated() {
+                group.addTask {
+                    let result = await resolveStream(
+                        hashSpec: hashSpec,
+                        albumID: candidate.albumID,
+                        track: track
+                    )
+                    return (index, result)
+                }
+            }
+
+            var results: [(Int, ResolvedAudioSource)] = []
+            for await (index, resolved) in group {
+                if let resolved {
+                    results.append((index, resolved))
+                    // Index 0 is the highest-tier requested hash; return immediately once it lands.
+                    if index == 0 {
+                        group.cancelAll()
+                        return resolved
+                    }
+                }
+            }
+            return results.min(by: { $0.0 < $1.0 })?.1
+        }
+    }
+
+    private func resolveStream(
+        hashSpec: HashSpec,
+        albumID: String,
+        track: Track
+    ) async -> ResolvedAudioSource? {
+        let key = Insecure.MD5.hash(data: Data("\(hashSpec.hash)kgcloudv2".utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let streamURL = "https://trackercdn.kugou.com/i/v2/?key=\(key)&hash=\(hashSpec.hash)"
+            + "&appid=1005&pid=2&cmd=25&behavior=play&album_id=\(albumID)"
+        guard let streamData = try? await httpClient.data(
+            from: streamURL,
+            source: id,
+            operation: "resolve-stream",
+            timeoutInterval: 5
+        ) else { return nil }
+
+        guard let object = try? JSONSerialization.jsonObject(with: streamData) as? [String: Any] else {
+            return nil
+        }
+        if let status = object["status"] as? Int, status != 1 {
+            return nil
+        }
+        if let freePart = object["free_part"] as? Int, freePart == 1 {
+            return nil
+        }
+        guard let urlStrings = object["url"] as? [String],
+              let url = urlStrings.compactMap(URL.init(string:)).first
+        else { return nil }
+
+        let timeLengthSeconds = (object["timeLength"] as? Int)
+            ?? Int((object["timeLength"] as? String) ?? "")
+        let resolvedDurationMS = timeLengthSeconds.map { $0 * 1_000 }
+        guard AudioSourceTrackMatcher.isAcceptableResolvedDuration(
+            trackDurationMS: track.durationMS,
+            resolvedDurationMS: resolvedDurationMS
+        ) else {
+            return nil
+        }
+
+        let rawBitrate = (object["bitRate"] as? Int)
+            ?? Int((object["bitRate"] as? String) ?? "")
+        let bitrateKbps: Int? = rawBitrate.map { $0 > 10_000 ? $0 / 1_000 : $0 } ?? hashSpec.fallbackBitrateKbps
+        let extName = (object["extName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fileExtension = (extName?.isEmpty == false ? extName : nil)
+            ?? (url.pathExtension.isEmpty ? hashSpec.fallbackExtension : url.pathExtension.lowercased())
+        let fileSize = (object["fileSize"] as? Int64)
+            ?? (object["fileSize"] as? Int).map(Int64.init)
+            ?? Int64((object["fileSize"] as? String) ?? "")
+
+        let qualityLevel = ResolvedAudioSource.inferredQualityLevel(
+            bitrateKbps: bitrateKbps,
+            fileExtension: fileExtension
+        ) ?? hashSpec.qualityLevel.rawValue
+
+        return ResolvedAudioSource(
+            id: id,
+            displayName: displayName,
+            url: url,
+            qualityLevel: qualityLevel,
+            bitrateKbps: bitrateKbps,
+            fileExtension: fileExtension,
+            byteCount: fileSize,
+            durationMS: resolvedDurationMS
+        )
+    }
+
+    static func orderedHashes(
+        sqHash: String?,
+        highHash: String?,
+        standardHash: String?,
+        preferredQuality: AudioQuality
+    ) -> [HashSpec] {
+        var specs: [HashSpec] = []
+        var seen = Set<String>()
+
+        func appendIfNew(_ hash: String?, quality: AudioQuality, bitrate: Int, ext: String) {
+            guard let hash = nonEmptyHash(hash), seen.insert(hash.lowercased()).inserted else { return }
+            specs.append(HashSpec(hash: hash, qualityLevel: quality, fallbackBitrateKbps: bitrate, fallbackExtension: ext))
+        }
+
+        if preferredQuality.qualityRank >= AudioQuality.lossless.qualityRank {
+            appendIfNew(sqHash, quality: .lossless, bitrate: 900, ext: "flac")
+            appendIfNew(highHash, quality: .exhigh, bitrate: 320, ext: "mp3")
+            appendIfNew(standardHash, quality: .standard, bitrate: 128, ext: "mp3")
+        } else if preferredQuality.qualityRank >= AudioQuality.higher.qualityRank {
+            appendIfNew(highHash, quality: .exhigh, bitrate: 320, ext: "mp3")
+            appendIfNew(standardHash, quality: .standard, bitrate: 128, ext: "mp3")
+        } else {
+            appendIfNew(standardHash, quality: .standard, bitrate: 128, ext: "mp3")
+            appendIfNew(highHash, quality: .exhigh, bitrate: 320, ext: "mp3")
+        }
+        return specs
+    }
+
+    private static func nonEmptyHash(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed != "00000000000000000000000000000000"
+        else { return nil }
+        return trimmed
+    }
+
+    struct HashSpec: Sendable, Equatable {
         let hash: String
+        let qualityLevel: AudioQuality
+        let fallbackBitrateKbps: Int
+        let fallbackExtension: String
+    }
+
+    private struct Candidate {
+        let hashes: [HashSpec]
         let albumID: String
+        let durationMS: Int
+        let score: Int
     }
 }

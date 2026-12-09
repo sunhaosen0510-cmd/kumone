@@ -41,6 +41,7 @@ INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationLand
 // Written into Info.plist as KumoneDistribution; see DistributionChannel.
 // TestFlight.xcconfig overrides it.
 KUMONE_DISTRIBUTION = sideload
+KUMONE_GITHUB_REPO = sunhaosen0510-cmd/kumone
 
 // ==========================================
 // Entitlements
