@@ -16,7 +16,7 @@ workflows:
           swift --version
       - name: Run KumoneCore unit tests
         script: |
-          swift test --build-system native --filter "AudioSourceTrackMatcherTests|UnblockEnhancedTests|AudioCacheTests|QueuePrefetchTests"
+          swift test --build-system native --disable-xctest --enable-swift-testing --filter "AudioSourceTrackMatcherTests|UnblockEnhancedTests|AudioCacheTests|QueuePrefetchTests"
       - name: Build unsigned iOS IPA and SideStore source
         script: |
           set -euo pipefail
