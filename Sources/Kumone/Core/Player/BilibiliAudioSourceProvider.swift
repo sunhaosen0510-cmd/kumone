@@ -251,7 +251,15 @@ struct BilibiliAudioSourceProvider: AudioSourceProvider {
         let isNonStandardPort = (url.port != nil && url.port != 443 && url.port != 80)
         let isP2PNode = host.contains("mcdn.bilivideo") || host.contains("szbdyd.com") || host.hasPrefix("xy")
         if !isP2PNode && !isNonStandardPort && host.contains("upos-") {
-            return 100
+            // Tencent COS, Alibaba, and HWB edge mirrors consistently show lower
+            // first-byte latency than generic Huawei (`mirrorhw`) nodes.
+            if host.contains("mirrorcos")
+                || host.contains("mirrorali")
+                || host.contains("mirrorhwb")
+                || host.contains("mirrorbs") {
+                return 120
+            }
+            return 95
         }
         if !isP2PNode && !isNonStandardPort {
             return 70

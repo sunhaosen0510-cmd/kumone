@@ -32,7 +32,16 @@ final class ExploreViewModel: ObservableObject {
         loadTask = Task { await loadMore() }
     }
 
-    func loadMore() async {
+    func reload() async {
+        loadTask?.cancel()
+        isLoading = false
+        offset = 0
+        highQualityBefore = 0
+        hasMore = true
+        await loadMore(replacingExisting: true)
+    }
+
+    func loadMore(replacingExisting: Bool = false) async {
         guard !isLoading, hasMore else { return }
         isLoading = true
         defer { isLoading = false }
@@ -45,13 +54,17 @@ final class ExploreViewModel: ObservableObject {
             hasMore = false
         case "推荐歌单":
             if let result = try? await MusicAPI.personalizedPlaylists(limit: 100) {
-                playlists = result
+                playlists = replacingExisting ? result.shuffled() : result
             }
             hasMore = false
         case "精品歌单":
             if let result = try? await MusicAPI.highQualityPlaylists(before: highQualityBefore) {
-                let existing = Set(playlists.map(\.id))
-                playlists += result.playlists.filter { !existing.contains($0.id) }
+                if replacingExisting {
+                    playlists = result.playlists
+                } else {
+                    let existing = Set(playlists.map(\.id))
+                    playlists += result.playlists.filter { !existing.contains($0.id) }
+                }
                 highQualityBefore = result.lasttime ?? 0
                 hasMore = result.more ?? false
             } else {
@@ -62,8 +75,12 @@ final class ExploreViewModel: ObservableObject {
             if let result = try? await MusicAPI.topPlaylists(
                 category: cat == "全部" ? "全部" : cat, offset: offset
             ) {
-                let existing = Set(playlists.map(\.id))
-                playlists += result.playlists.filter { !existing.contains($0.id) }
+                if replacingExisting {
+                    playlists = result.playlists
+                } else {
+                    let existing = Set(playlists.map(\.id))
+                    playlists += result.playlists.filter { !existing.contains($0.id) }
+                }
                 offset += 50
                 hasMore = (result.more ?? false) && offset < 500
             } else {
@@ -124,6 +141,9 @@ struct ExploreView: View {
             }
         }
         .navigationTitle("精选")
+        .refreshable {
+            await model.reload()
+        }
         .task {
             if model.playlists.isEmpty, model.toplists.isEmpty {
                 await model.loadMore()

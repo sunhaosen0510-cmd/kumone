@@ -514,4 +514,136 @@ struct UnblockEnhancedTests {
             strategy: .qualityFirst
         )))
     }
+
+    @Test func headChunkPrefetchCacheFetchesValidatesAndEvictsLRU() async throws {
+        let testID = UUID().uuidString
+        defer { MockAudioURLProtocol.unregister(id: testID) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockAudioURLProtocol.self]
+        config.httpAdditionalHeaders = ["X-Mock-Test-ID": testID]
+        let session = URLSession(configuration: config)
+
+        let chunk = Data(repeating: 0xAB, count: 4_096)
+        MockAudioURLProtocol.register(id: testID) { request in
+            let url = request.url!
+            if url.absoluteString.contains("trial60s") {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 206,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "audio/mpeg",
+                        "Content-Range": "bytes 0-4095/961483"
+                    ]
+                )!
+                return (response, chunk)
+            }
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 206,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "audio/mpeg",
+                    "Content-Range": "bytes 0-4095/4000000"
+                ]
+            )!
+            return (response, chunk)
+        }
+
+        let cache = HeadChunkPrefetchCache(maxMemoryBytes: 6_000)
+        let trialURL = URL(string: "https://kw.test/resource/trial60s.mp3")!
+        let rejected = await cache.prefetch(
+            url: trialURL,
+            chunkBytes: 4_096,
+            expectedTrackDurationMS: 240_000,
+            requiresUnblockValidation: true,
+            session: session
+        )
+        #expect(rejected == nil)
+
+        let url1 = URL(string: "https://cdn.test/song1.mp3")!
+        let head1 = try #require(await cache.prefetch(
+            url: url1,
+            chunkBytes: 4_096,
+            expectedTrackDurationMS: 240_000,
+            requiresUnblockValidation: true,
+            session: session
+        ))
+        #expect(head1.data.count == 4_096)
+        #expect(head1.contentLength == 4_000_000)
+        #expect(head1.fileExtension == "mp3")
+        #expect(await cache.cachedHead(for: url1)?.data.count == 4_096)
+
+        // Adding a second 4 KB entry exceeds the 6 KB budget and evicts song1.
+        let url2 = URL(string: "https://cdn.test/song2.mp3")!
+        let head2 = try #require(await cache.prefetch(
+            url: url2,
+            chunkBytes: 4_096,
+            session: session
+        ))
+        #expect(head2.data.count == 4_096)
+        #expect(await cache.cachedHead(for: url1) == nil)
+        #expect(await cache.cachedHead(for: url2) != nil)
+        #expect(await cache.totalStoredBytes <= 6_000)
+    }
+
+    @Test func bilibiliPrefersFastCosAndHwbMirrorsOverGenericHuawei() {
+        let itemCos: [String: Any] = [
+            "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/a.m4s",
+            "backupUrl": ["https://upos-sz-mirrorcos.bilivideo.com/a.m4s"]
+        ]
+        #expect(
+            BilibiliAudioSourceProvider.preferredCDNURL(from: itemCos)?.host
+                == "upos-sz-mirrorcos.bilivideo.com"
+        )
+
+        let itemHwb: [String: Any] = [
+            "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/a.m4s",
+            "backupUrl": ["https://upos-sz-mirrorhwb.bilivideo.com/a.m4s"]
+        ]
+        #expect(
+            BilibiliAudioSourceProvider.preferredCDNURL(from: itemHwb)?.host
+                == "upos-sz-mirrorhwb.bilivideo.com"
+        )
+    }
+
+    @Test func homeAutoRefreshDetectsStalenessDayChangeAndNewLikes() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+
+        #expect(!HomeViewModel.shouldAutoRefresh(
+            lastLoadedAt: base,
+            lastLoadedDay: base,
+            lastLikedCount: 10,
+            currentLikedCount: 12,
+            now: base.addingTimeInterval(5 * 60),
+            calendar: calendar
+        ))
+        #expect(HomeViewModel.shouldAutoRefresh(
+            lastLoadedAt: base,
+            lastLoadedDay: base,
+            lastLikedCount: 10,
+            currentLikedCount: 10,
+            now: base.addingTimeInterval(31 * 60),
+            calendar: calendar
+        ))
+        #expect(HomeViewModel.shouldAutoRefresh(
+            lastLoadedAt: base,
+            lastLoadedDay: base,
+            lastLikedCount: 10,
+            currentLikedCount: 13,
+            now: base.addingTimeInterval(2 * 60),
+            calendar: calendar
+        ))
+        #expect(HomeViewModel.shouldAutoRefresh(
+            lastLoadedAt: base,
+            lastLoadedDay: base,
+            lastLikedCount: 10,
+            currentLikedCount: 10,
+            now: base.addingTimeInterval(24 * 3_600),
+            calendar: calendar
+        ))
+    }
 }

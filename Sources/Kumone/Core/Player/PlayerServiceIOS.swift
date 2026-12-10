@@ -242,9 +242,11 @@ final class PlayerService: ObservableObject {
 
     /// Fills the cache with the next few songs while the network is free.
     private let queuePrefetcher = QueuePrefetcher()
-    /// Lightweight URL-only pre-resolution on both Wi-Fi and cellular networks (zero audio bytes).
+    /// Lightweight URL + head-chunk pre-resolution on both Wi-Fi and cellular networks.
     private var urlWarmupTask: Task<Void, Never>?
     private var urlWarmupSignature = ""
+    private var officialURLCache: [String: (data: SongURLData, fetchedAt: Date)] = [:]
+    private var isFetchingAutoplay = false
     private var prefetchObservations: Set<AnyCancellable> = []
     private var prefetchUpdateScheduled = false
 
@@ -645,9 +647,10 @@ final class PlayerService: ObservableObject {
         let track = fmUpcoming.removeFirst()
         pendingAutoAdvance = true
         startPlaying(track)
-        if fmUpcoming.count < 1 {
+        if fmUpcoming.count < 3 {
             if let more = try? await MusicAPI.personalFM() {
-                fmUpcoming.append(contentsOf: more)
+                let existingIDs = Set(fmUpcoming.map(\.id) + [track.id])
+                fmUpcoming.append(contentsOf: more.filter { !existingIDs.contains($0.id) })
             }
         }
     }
@@ -674,6 +677,12 @@ final class PlayerService: ObservableObject {
         var idx = currentIndex + 1
         if idx >= activeQueue.count {
             guard repeatMode == .all else {
+                if SettingsManager.shared.enableAutoplaySimilar,
+                   !usesOfflineQueue,
+                   let seedTrack = currentTrack {
+                    Task { await appendSimilarAndAdvance(from: seedTrack, userInitiated: userInitiated) }
+                    return
+                }
                 if userInitiated {
                     ToastCenter.shared.show(String(localized: "已经是最后一首了"))
                 } else {
@@ -687,6 +696,44 @@ final class PlayerService: ObservableObject {
         currentIndex = idx
         pendingAutoAdvance = !userInitiated
         startPlaying(activeQueue[idx])
+    }
+
+    /// Soda Music / QQ Music-style infinite playback: when the queue reaches
+    /// its final song in non-repeating mode, fetch similar recommendations
+    /// seeded by the track that just finished and keep playing seamlessly.
+    private func appendSimilarAndAdvance(from seedTrack: Track, userInitiated: Bool) async {
+        guard !isFetchingAutoplay else { return }
+        isFetchingAutoplay = true
+        defer { isFetchingAutoplay = false }
+
+        let recentIDs = Set(activeQueue.suffix(60).map(\.id) + [seedTrack.id])
+        var candidates: [Track] = (try? await MusicAPI.similarSongs(id: seedTrack.id, limit: 20)) ?? []
+        if candidates.filter({ !recentIDs.contains($0.id) }).count < 4, AccountStore.shared.isLoggedIn {
+            if let fmTracks = try? await MusicAPI.personalFM() {
+                candidates.append(contentsOf: fmTracks)
+            }
+        }
+        var seen = recentIDs
+        let fresh = candidates.filter { seen.insert($0.id).inserted }
+        guard !fresh.isEmpty else {
+            if userInitiated {
+                ToastCenter.shared.show(String(localized: "已经是最后一首了"))
+            } else {
+                isPlaying = false
+                NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+            }
+            return
+        }
+
+        let startOffset = activeQueue.count
+        queue.append(contentsOf: fresh)
+        if shuffleEnabled {
+            shuffledQueue.append(contentsOf: fresh)
+        }
+        currentIndex = startOffset
+        pendingAutoAdvance = !userInitiated
+        startPlaying(activeQueue[startOffset])
+        ToastCenter.shared.show(String(localized: "已为你续播相似推荐"))
     }
 
     private func handleItemEnded() {
@@ -1006,31 +1053,33 @@ final class PlayerService: ObservableObject {
             guard generation == resolveGeneration else { return }
         }
 
-        var data: SongURLData?
-        do {
-            data = try await MusicAPI.songURLRetrying(ids: [track.id], level: quality).first
-            if data?.url == nil, !isKnownRestricted, quality != AudioQuality.standard.rawValue {
-                data = try await MusicAPI.songURLRetrying(ids: [track.id], level: AudioQuality.standard.rawValue).first
-            }
-        } catch {
-            guard generation == resolveGeneration else { return }
-            if !(error is CancellationError) {
-                lastResolveFailure = error.localizedDescription
-                Self.resolveLog.error("Playback URL for \(track.id) failed: \(String(describing: error))")
-            }
-            // A download covers a request that died on the network. Anything
-            // else goes on below: a cached copy, then third-party sources.
-            if ConnectivityFailure.matches(error) {
-                if let lease = await acquireOfflineLease(for: track, generation: generation, anyQuality: true) {
-                    await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
-                    return
+        var data: SongURLData? = skipsLocalCopies ? nil : cachedOfficialSongURL(trackID: track.id, quality: quality)
+        if data == nil {
+            do {
+                data = try await MusicAPI.songURLRetrying(ids: [track.id], level: quality).first
+                if data?.url == nil, !isKnownRestricted, quality != AudioQuality.standard.rawValue {
+                    data = try await MusicAPI.songURLRetrying(ids: [track.id], level: AudioQuality.standard.rawValue).first
                 }
+            } catch {
                 guard generation == resolveGeneration else { return }
-                if usesOfflineQueue {
-                    if cacheEnabled, await loadFallbackCache(for: track, generation: generation, allowsUnblock: allowsUnblock, resumeAt: resumeAt) { return }
+                if !(error is CancellationError) {
+                    lastResolveFailure = error.localizedDescription
+                    Self.resolveLog.error("Playback URL for \(track.id) failed: \(String(describing: error))")
+                }
+                // A download covers a request that died on the network. Anything
+                // else goes on below: a cached copy, then third-party sources.
+                if ConnectivityFailure.matches(error) {
+                    if let lease = await acquireOfflineLease(for: track, generation: generation, anyQuality: true) {
+                        await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
+                        return
+                    }
                     guard generation == resolveGeneration else { return }
-                    unavailableOffline(track, generation: generation)
-                    return
+                    if usesOfflineQueue {
+                        if cacheEnabled, await loadFallbackCache(for: track, generation: generation, allowsUnblock: allowsUnblock, resumeAt: resumeAt) { return }
+                        guard generation == resolveGeneration else { return }
+                        unavailableOffline(track, generation: generation)
+                        return
+                    }
                 }
             }
         }
@@ -1179,6 +1228,8 @@ final class PlayerService: ObservableObject {
         if SettingsManager.shared.enableAudioCache, !isTrial {
             let cacheLimitMB = await SettingsManager.shared.effectiveAudioCacheSizeMB()
             guard generation == resolveGeneration else { return .superseded }
+            let prefetchedHead = await HeadChunkPrefetchCache.shared.cachedHead(for: remote)
+            guard generation == resolveGeneration else { return .superseded }
             let source: AudioCacheSource = unblockSource.map(AudioCacheSource.unblock) ?? .origin
             do {
                 let loader = try CachingAudioResourceLoader(
@@ -1188,7 +1239,8 @@ final class PlayerService: ObservableObject {
                     servedQuality: servedQuality,
                     source: source,
                     maximumCacheSizeMB: cacheLimitMB,
-                    requestHeaders: requestHeaders
+                    requestHeaders: requestHeaders,
+                    prefetchedHead: prefetchedHead
                 )
                 guard generation == resolveGeneration else {
                     loader.cancel()
@@ -1462,6 +1514,10 @@ final class PlayerService: ObservableObject {
         itemStatusObservation = nil
         engine.replaceCurrentItem(with: nil)
         releaseCurrentPlaybackResources()
+        invalidateOfficialSongURL(trackID: track.id)
+        if let failedURL = remoteURL {
+            Task { await HeadChunkPrefetchCache.shared.invalidate(url: failedURL) }
+        }
         let connectivity = error.map(ConnectivityFailure.matches) ?? false
 
         guard itemRetryGeneration != generation else {
@@ -1581,6 +1637,7 @@ final class PlayerService: ObservableObject {
             DownloadManager.shared.$network.map { _ in }.eraseToAnyPublisher(),
             DownloadManager.shared.$jobs.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$enableAudioCache.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$enableHeadChunkPrefetch.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$audioQuality.map { _ in }.eraseToAnyPublisher(),
             NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).map { _ in }.eraseToAnyPublisher(),
         ]
@@ -1633,25 +1690,42 @@ final class PlayerService: ObservableObject {
             queuePrefetcher.update(nil)
         }
 
-        // Always warm up streaming URLs for the next 3 restricted tracks on BOTH
-        // Wi-Fi and 5G/4G (~15 KB JSON total, zero audio bytes). Running this
-        // concurrently alongside Wi-Fi prefetch prevents slow switches when the
-        // listener skips ahead before large FLAC files finish caching, and does
-        // not cancel on brief buffering flickers.
-        guard SettingsManager.shared.canResolveUnblockedTracks,
-              QueuePrefetcher.permitsURLWarmup(network: networkState, lowPower: lowPower) else {
+        // Douyin / Soda Music-style concurrent warmup:
+        // 1. Pre-resolve streaming URLs for the next 3 tracks (on both Wi-Fi and 5G/4G).
+        // 2. When `enableHeadChunkPrefetch` is on, pre-buffer the first 512 KB (5G)
+        //    or 1 MB (Wi-Fi) of the next 2 tracks into RAM so switching starts in <100 ms
+        //    while the remainder streams seamlessly in the background.
+        guard QueuePrefetcher.permitsURLWarmup(network: networkState, lowPower: lowPower) else {
             urlWarmupTask?.cancel()
             urlWarmupTask = nil
             urlWarmupSignature = ""
             return
         }
 
+        let allowsUnblock = SettingsManager.shared.canResolveUnblockedTracks
+        let headChunkEnabled = SettingsManager.shared.enableHeadChunkPrefetch
+        let quality = SettingsManager.shared.audioQuality.rawValue
+        let isWiFiFree = QueuePrefetcher.permits(network: networkState, lowPower: lowPower)
+        let chunkBytes = isWiFiFree ? HeadChunkPrefetchCache.wifiChunkBytes : HeadChunkPrefetchCache.cellularChunkBytes
+
         let warmupTargets = Array(upcoming.filter { track in
-            track.id != current.id
-                && !DownloadManager.shared.isDownloaded(trackID: track.id)
-                && isKnownRestrictedTrack(track)
+            track.id != current.id && !DownloadManager.shared.isDownloaded(trackID: track.id)
         }.prefix(3))
         guard !warmupTargets.isEmpty else {
+            urlWarmupTask?.cancel()
+            urlWarmupTask = nil
+            urlWarmupSignature = ""
+            return
+        }
+
+        let targetEntries: [(index: Int, track: Track, isRestricted: Bool)] = warmupTargets.enumerated().compactMap { idx, track in
+            let restricted = isKnownRestrictedTrack(track)
+            if restricted {
+                return allowsUnblock ? (idx, track, true) : nil
+            }
+            return (headChunkEnabled && idx < 2) ? (idx, track, false) : nil
+        }
+        guard !targetEntries.isEmpty else {
             urlWarmupTask?.cancel()
             urlWarmupTask = nil
             urlWarmupSignature = ""
@@ -1662,26 +1736,111 @@ final class PlayerService: ObservableObject {
         let context = SettingsManager.shared.currentAudioSourceContext()
         let strategy = SettingsManager.shared.unblockStrategy
         let sourceKey = enabledSources.map(\.rawValue).sorted().joined(separator: ",")
-        let signature = "\(warmupTargets.map(\.id))|\(context.preferredQuality.rawValue)|\(strategy.rawValue)|\(sourceKey)"
+        let signature = "\(targetEntries.map(\.track.id))|\(quality)|\(strategy.rawValue)|\(sourceKey)|\(headChunkEnabled)|\(chunkBytes)"
         guard signature != urlWarmupSignature || urlWarmupTask == nil else { return }
 
         urlWarmupTask?.cancel()
         urlWarmupSignature = signature
-        urlWarmupTask = Task {
+        urlWarmupTask = Task { [weak self] in
             await withTaskGroup(of: Void.self) { group in
-                for track in warmupTargets {
+                for item in targetEntries {
                     group.addTask {
                         guard !Task.isCancelled else { return }
-                        await UnblockService.warmup(
-                            track,
-                            enabledSources: enabledSources,
-                            context: context,
-                            strategy: strategy
-                        )
+                        if item.isRestricted {
+                            await UnblockService.warmup(
+                                item.track,
+                                enabledSources: enabledSources,
+                                context: context,
+                                strategy: strategy
+                            )
+                            guard !Task.isCancelled, headChunkEnabled, item.index < 2 else { return }
+                            if let cachedDisk = try? await AudioCache.shared.entry(
+                                for: item.track.id,
+                                requestedQuality: quality,
+                                allowsUnblock: true
+                            ), AudioSourceTrackMatcher.isAcceptableFileSize(
+                                trackDurationMS: item.track.durationMS,
+                                byteCount: cachedDisk.metadata.byteCount
+                            ) {
+                                return
+                            }
+                            if let resolved = await UnblockResolutionCache.shared.bestCached(
+                                for: item.track.id,
+                                enabledSources: enabledSources,
+                                excluding: []
+                            ) {
+                                _ = await HeadChunkPrefetchCache.shared.prefetch(
+                                    url: resolved.url,
+                                    headers: resolved.headers,
+                                    chunkBytes: chunkBytes,
+                                    expectedTrackDurationMS: item.track.durationMS,
+                                    requiresUnblockValidation: true
+                                )
+                            }
+                        } else {
+                            guard headChunkEnabled, item.index < 2 else { return }
+                            if (try? await AudioCache.shared.entry(
+                                for: item.track.id,
+                                requestedQuality: quality,
+                                allowsUnblock: false
+                            )) != nil {
+                                return
+                            }
+                            let existing = await MainActor.run {
+                                self?.cachedOfficialSongURL(trackID: item.track.id, quality: quality)
+                            }
+                            let songData: SongURLData?
+                            if let existing {
+                                songData = existing
+                            } else {
+                                songData = try? await MusicAPI.songURL(ids: [item.track.id], level: quality).first
+                                if let songData, songData.url != nil, songData.freeTrialInfo == nil {
+                                    await MainActor.run {
+                                        self?.storeOfficialSongURL(songData, trackID: item.track.id, quality: quality)
+                                    }
+                                }
+                            }
+                            guard !Task.isCancelled,
+                                  let songData,
+                                  songData.freeTrialInfo == nil,
+                                  let raw = songData.url,
+                                  let url = URL(string: raw.replacingOccurrences(of: "http://", with: "https://"))
+                            else { return }
+                            _ = await HeadChunkPrefetchCache.shared.prefetch(
+                                url: url,
+                                chunkBytes: chunkBytes
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    private func cachedOfficialSongURL(trackID: Int, quality: String) -> SongURLData? {
+        let key = "\(trackID)|\(quality)"
+        guard let entry = officialURLCache[key] else { return nil }
+        if Date().timeIntervalSince(entry.fetchedAt) >= 10 * 60 {
+            officialURLCache.removeValue(forKey: key)
+            return nil
+        }
+        return entry.data
+    }
+
+    private func storeOfficialSongURL(_ data: SongURLData, trackID: Int, quality: String) {
+        let key = "\(trackID)|\(quality)"
+        officialURLCache[key] = (data, Date())
+        if officialURLCache.count > 30 {
+            let oldest = officialURLCache.sorted { $0.value.fetchedAt < $1.value.fetchedAt }
+            for (k, _) in oldest.prefix(officialURLCache.count - 30) {
+                officialURLCache.removeValue(forKey: k)
+            }
+        }
+    }
+
+    private func invalidateOfficialSongURL(trackID: Int) {
+        let prefix = "\(trackID)|"
+        officialURLCache = officialURLCache.filter { !$0.key.hasPrefix(prefix) }
     }
 
     /// A downloaded copy of the track. Online it must match the chosen quality
@@ -1983,6 +2142,7 @@ final class PlayerService: ObservableObject {
         urlWarmupTask?.cancel()
         urlWarmupTask = nil
         urlWarmupSignature = ""
+        officialURLCache.removeAll()
         pendingAudioResourceLoader?.cancel()
         pendingAudioResourceLoader = nil
         itemStatusObservation?.invalidate()

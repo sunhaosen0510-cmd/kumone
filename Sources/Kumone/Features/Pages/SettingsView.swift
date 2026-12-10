@@ -115,6 +115,16 @@ struct SettingsView: View {
                 Text("无版权或下架歌曲将从已启用音源中匹配播放")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                #if os(iOS)
+                Toggle("切歌首段预缓冲", isOn: $settings.enableHeadChunkPrefetch)
+                Text("播放时自动预缓冲下 2 首的前 512 KB（Wi-Fi 下 1 MB），切歌接近零等待")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("播完自动续播相似歌曲", isOn: $settings.enableAutoplaySimilar)
+                Text("非循环模式下播到最后一首时，自动接上与当前歌曲风格相近的推荐曲目")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                #endif
             }
             #if os(macOS)
 
@@ -140,7 +150,7 @@ struct SettingsView: View {
                             Text(strategy.displayName).tag(strategy)
                         }
                     }
-                    Text("音质优先会短暂等待（最多约 1.5 秒）以优先获取 FLAC/320k；极速起播则按最快返回直接播放")
+                    Text("音质优先会短暂等待（最多约 0.7 秒）以优先获取 FLAC/320k；极速起播则按最快返回直接播放")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Toggle("切歌时弹窗提示第三方音源", isOn: $settings.showUnblockToast)

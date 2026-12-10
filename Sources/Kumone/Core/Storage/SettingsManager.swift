@@ -146,6 +146,8 @@ final class SettingsManager: ObservableObject {
         static let showUnblockToast = "settings.showUnblockToast"
         static let customUnblockURL = "settings.customUnblockURL"
         static let customUnblockHeaders = "settings.customUnblockHeaders"
+        static let enableHeadChunkPrefetch = "settings.enableHeadChunkPrefetch"
+        static let enableAutoplaySimilar = "settings.enableAutoplaySimilar"
         static let autoCheckUpdates = "settings.autoCheckUpdates"
         static let desktopLyrics = "settings.showDesktopLyrics"
         #if os(macOS)
@@ -300,6 +302,18 @@ final class SettingsManager: ObservableObject {
     /// Optional custom HTTP headers (`Key: Value`, one per line) for the custom endpoint.
     @Published var customUnblockHeaders: String {
         didSet { UserDefaults.standard.set(customUnblockHeaders, forKey: Keys.customUnblockHeaders) }
+    }
+
+    /// Douyin/Soda-style concurrent head-chunk pre-buffering (first 512 KB on
+    /// cellular, 1 MB on Wi-Fi) for the next 2 tracks so switching feels instant.
+    @Published var enableHeadChunkPrefetch: Bool {
+        didSet { UserDefaults.standard.set(enableHeadChunkPrefetch, forKey: Keys.enableHeadChunkPrefetch) }
+    }
+
+    /// Automatically append similar recommendations when a non-repeating queue
+    /// finishes its last track (Soda Music / QQ Music style infinite radio).
+    @Published var enableAutoplaySimilar: Bool {
+        didSet { UserDefaults.standard.set(enableAutoplaySimilar, forKey: Keys.enableAutoplaySimilar) }
     }
 
     var canResolveUnblockedTracks: Bool {
@@ -525,6 +539,8 @@ final class SettingsManager: ObservableObject {
         showUnblockToast = defaults.object(forKey: Keys.showUnblockToast) as? Bool ?? false
         customUnblockURL = defaults.string(forKey: Keys.customUnblockURL) ?? ""
         customUnblockHeaders = defaults.string(forKey: Keys.customUnblockHeaders) ?? ""
+        enableHeadChunkPrefetch = defaults.object(forKey: Keys.enableHeadChunkPrefetch) as? Bool ?? true
+        enableAutoplaySimilar = defaults.object(forKey: Keys.enableAutoplaySimilar) as? Bool ?? true
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         #if os(macOS)

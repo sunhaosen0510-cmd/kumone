@@ -112,6 +112,11 @@ final class CachingAudioResourceLoader: NSObject {
     /// Moves to the CDN twin when its host cannot be reached (see
     /// `CDNHost`). Read and written on the delegate queue only.
     private var remoteURL: URL
+    /// Expands AVPlayer's tiny initial probe (`bytes=0-1`) into a single 512 KB
+    /// head request so MP4/fMP4 (`moov`+`sidx`+first frames) and MP3 headers
+    /// arrive in one round trip instead of 3–4 serial CDN requests.
+    static let initialPrefetchByteCount: Int64 = 524_288
+
     private let trackID: Int
     private let requestedQuality: String
     private let servedQuality: String?
@@ -119,6 +124,9 @@ final class CachingAudioResourceLoader: NSObject {
     private let maximumCacheSizeMB: Int
     private let cache: AudioCache
     private let requestHeaders: [String: String]
+    private var prefetchedHead: PrefetchedAudioHead?
+    private var prefetchedHeadData: Data?
+    private var writeSessionInitializing = false
     private let delegateQueue: OperationQueue
     private let resourceLoaderQueue: DispatchQueue
     private var session: URLSession!
@@ -201,11 +209,13 @@ final class CachingAudioResourceLoader: NSObject {
             initializesResource = false
         }
 
-        init(initializing pending: PendingRequest, pendingRequestID: ObjectIdentifier) {
+        init(
+            initializing pending: PendingRequest,
+            pendingRequestID: ObjectIdentifier,
+            requestedUpperBound: Int64?
+        ) {
             requestedOffset = pending.requestedOffset
-            requestedUpperBound = pending.requestsAllDataToEnd
-                ? nil
-                : pending.requestedOffset + pending.requestedLength
+            self.requestedUpperBound = requestedUpperBound
             range = nil
             scheduledRangeID = nil
             directPendingRequestID = pendingRequestID
@@ -222,7 +232,8 @@ final class CachingAudioResourceLoader: NSObject {
         maximumCacheSizeMB: Int,
         cache: AudioCache = .shared,
         sessionConfiguration: URLSessionConfiguration = .default,
-        requestHeaders: [String: String] = [:]
+        requestHeaders: [String: String] = [:],
+        prefetchedHead: PrefetchedAudioHead? = nil
     ) throws {
         self.remoteURL = remoteURL
         self.trackID = trackID
@@ -232,6 +243,7 @@ final class CachingAudioResourceLoader: NSObject {
         self.maximumCacheSizeMB = maximumCacheSizeMB
         self.cache = cache
         self.requestHeaders = requestHeaders
+        self.prefetchedHead = prefetchedHead
 
         var components = URLComponents(url: remoteURL, resolvingAgainstBaseURL: false)
         components?.scheme = "kumone-cache"
@@ -291,6 +303,9 @@ final class CachingAudioResourceLoader: NSObject {
     private func cancelOnDelegateQueue() {
         guard !cancelled else { return }
         cancelled = true
+        prefetchedHead = nil
+        prefetchedHeadData = nil
+        writeSessionInitializing = false
         let cancellationError = CancellationError()
         for pending in pendingRequests.values {
             pending.loadingRequest.finishLoading(with: cancellationError)
@@ -325,6 +340,11 @@ final class CachingAudioResourceLoader: NSObject {
         let pendingRequestID = ObjectIdentifier(loadingRequest)
         pendingRequests[pendingRequestID] = pending
         guard let expectedContentLength else {
+            if let head = prefetchedHead {
+                prefetchedHead = nil
+                initializeFromPrefetchedHead(head, firstPending: pending, id: pendingRequestID)
+                return
+            }
             if !pendingTasks.values.contains(where: \.initializesResource) {
                 startInitializationNetworkRequest(for: pending, id: pendingRequestID)
             }
@@ -339,12 +359,129 @@ final class CachingAudioResourceLoader: NSObject {
             finish(pending)
             return
         }
+        if writeSessionInitializing {
+            respondFromPrefetchedHeadData(to: pending)
+            return
+        }
         if cachingDisabled {
+            respondFromPrefetchedHeadData(to: pending)
+            guard pendingRequests[pendingRequestID] != nil else { return }
             startDirectNetworkRequest(for: pending, id: pendingRequestID)
         } else {
             respondWithCachedData(to: pending)
             guard pendingRequests[pendingRequestID] != nil else { return }
             startMissingNetworkRequests(in: range)
+        }
+    }
+
+    /// Initializes content metadata and serves the first 512 KB–1 MB straight
+    /// from an in-memory prefetched head chunk (<1 ms), while preparing the
+    /// disk cache file asynchronously for the remaining tail.
+    private func initializeFromPrefetchedHead(
+        _ head: PrefetchedAudioHead,
+        firstPending pending: PendingRequest,
+        id pendingRequestID: ObjectIdentifier
+    ) {
+        guard let uti = Self.resourceContentType(for: head.fileExtension) else {
+            startInitializationNetworkRequest(for: pending, id: pendingRequestID)
+            return
+        }
+        expectedContentLength = head.contentLength
+        contentType = head.contentType
+        resourceContentType = uti
+        prefetchedHeadData = head.data
+
+        guard pending.resolveRange(contentLength: head.contentLength) else {
+            fail(pending, with: CachingAudioResourceLoaderError.unexpectedContentRange(nil))
+            return
+        }
+        fillContentInformation(pending.loadingRequest.contentInformationRequest)
+        if pending.loadingRequest.dataRequest == nil {
+            finish(pending)
+        } else {
+            respondFromPrefetchedHeadData(to: pending)
+        }
+
+        guard Self.canCache(contentLength: head.contentLength, maximumSizeMB: maximumCacheSizeMB) else {
+            cachingDisabled = true
+            if pendingRequests[pendingRequestID] != nil {
+                startDirectNetworkRequest(for: pending, id: pendingRequestID)
+            }
+            return
+        }
+
+        writeSessionInitializing = true
+        let cache = cache
+        let trackID = trackID
+        let requestedQuality = requestedQuality
+        let servedQuality = servedQuality
+        let source = source
+        let maximumCacheSizeMB = maximumCacheSizeMB
+        let delegateQueue = delegateQueue
+        let headData = head.data
+        let fileExtension = head.fileExtension
+
+        Task {
+            do {
+                let writeSession = try await cache.beginWrite(
+                    trackID: trackID,
+                    requestedQuality: requestedQuality,
+                    servedQuality: servedQuality,
+                    source: source,
+                    fileExtension: fileExtension,
+                    maximumSizeMB: maximumCacheSizeMB
+                )
+                let fileHandle: FileHandle
+                do {
+                    fileHandle = try FileHandle(forUpdating: writeSession.partialFileURL)
+                    try fileHandle.seek(toOffset: 0)
+                    try fileHandle.write(contentsOf: headData)
+                } catch {
+                    try? await cache.discard(writeSession)
+                    throw error
+                }
+                delegateQueue.addOperation { [weak self] in
+                    guard let self, !self.cancelled else {
+                        try? fileHandle.close()
+                        Task { try? await cache.discard(writeSession) }
+                        return
+                    }
+                    self.writeSessionInitializing = false
+                    self.writeSession = writeSession
+                    self.fileHandle = fileHandle
+                    self.prefetchedHeadData = nil
+                    self.rangePlanner.recordCached(0..<Int64(headData.count))
+                    self.resolvePendingRequests(excluding: nil)
+                    self.finishCacheIfReady()
+                }
+            } catch {
+                delegateQueue.addOperation { [weak self] in
+                    guard let self, !self.cancelled else { return }
+                    self.writeSessionInitializing = false
+                    self.cachingDisabled = true
+                    for (requestID, waiting) in Array(self.pendingRequests) {
+                        self.respondFromPrefetchedHeadData(to: waiting)
+                        if self.pendingRequests[requestID] != nil {
+                            self.startDirectNetworkRequest(for: waiting, id: requestID)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func respondFromPrefetchedHeadData(to pending: PendingRequest) {
+        guard let headData = prefetchedHeadData,
+              let range = pending.range else { return }
+        let headLength = Int64(headData.count)
+        guard pending.deliveredOffset < headLength,
+              pending.deliveredOffset < range.upperBound else { return }
+        let endOffset = min(headLength, range.upperBound)
+        let slice = headData.subdata(in: Int(pending.deliveredOffset)..<Int(endOffset))
+        pending.loadingRequest.dataRequest?.respond(with: slice)
+        pending.deliveredOffset = endOffset
+        if pending.deliveredOffset == range.upperBound {
+            finish(pending)
         }
     }
 
@@ -365,21 +502,35 @@ final class CachingAudioResourceLoader: NSObject {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         applyCustomHeaders(to: &request)
         let rangeValue: String
+        let requestedUpperBound: Int64?
         if pending.requestsAllDataToEnd {
             rangeValue = "bytes=\(pending.requestedOffset)-"
+            requestedUpperBound = nil
         } else {
+            let effectiveLength: Int64
+            if pending.requestedOffset == 0,
+               pending.requestedLength < Self.initialPrefetchByteCount {
+                effectiveLength = Self.initialPrefetchByteCount
+            } else {
+                effectiveLength = pending.requestedLength
+            }
             let (upperBound, overflow) = pending.requestedOffset.addingReportingOverflow(
-                pending.requestedLength - 1
+                effectiveLength - 1
             )
             guard !overflow else {
                 fail(pending, with: CachingAudioResourceLoaderError.unexpectedContentRange(nil))
                 return
             }
             rangeValue = "bytes=\(pending.requestedOffset)-\(upperBound)"
+            requestedUpperBound = pending.requestedOffset + effectiveLength
         }
         request.setValue(rangeValue, forHTTPHeaderField: "Range")
         let task = session.dataTask(with: request)
-        let networkTask = NetworkTask(initializing: pending, pendingRequestID: id)
+        let networkTask = NetworkTask(
+            initializing: pending,
+            pendingRequestID: id,
+            requestedUpperBound: requestedUpperBound
+        )
         networkTask.task = task
         pending.directTaskIdentifier = task.taskIdentifier
         pendingTasks[task.taskIdentifier] = networkTask
@@ -832,15 +983,27 @@ final class CachingAudioResourceLoader: NSObject {
     ) {
         guard let pending = pendingRequests[pendingRequestID],
               let range = pending.range else { return }
-        guard dataStart == pending.deliveredOffset,
-              pending.deliveredOffset + Int64(data.count) <= range.upperBound else {
+        guard dataStart == pending.deliveredOffset else {
             fail(pending, with: CachingAudioResourceLoaderError.unexpectedContentRange(nil))
             return
         }
-        pending.loadingRequest.dataRequest?.respond(with: data)
-        pending.deliveredOffset += Int64(data.count)
+        let remaining = range.upperBound - pending.deliveredOffset
+        guard remaining > 0 else {
+            finish(pending)
+            networkTask.task?.cancel()
+            return
+        }
+        let deliverableCount = min(Int64(data.count), remaining)
+        let chunk = deliverableCount == Int64(data.count)
+            ? data
+            : data.prefix(Int(deliverableCount))
+        pending.loadingRequest.dataRequest?.respond(with: chunk)
+        pending.deliveredOffset += deliverableCount
         if pending.deliveredOffset == range.upperBound {
             finish(pending)
+            if deliverableCount < Int64(data.count) {
+                networkTask.task?.cancel()
+            }
         }
     }
 
@@ -945,14 +1108,23 @@ final class CachingAudioResourceLoader: NSObject {
         }
     }
 
-    private func cancelNetworkTasks() {
-        for networkTask in pendingTasks.values {
+    private func cancelNetworkTasks(keepingInitialPrefetch: Bool = false) {
+        var remaining: [Int: NetworkTask] = [:]
+        for (taskID, networkTask) in pendingTasks {
+            if keepingInitialPrefetch,
+               networkTask.initializesResource,
+               let range = networkTask.range,
+               range.lowerBound == 0,
+               range.upperBound <= Self.initialPrefetchByteCount {
+                remaining[taskID] = networkTask
+                continue
+            }
             networkTask.task?.cancel()
             if let scheduledRangeID = networkTask.scheduledRangeID {
                 rangePlanner.finish(scheduledRangeID)
             }
         }
-        pendingTasks.removeAll()
+        pendingTasks = remaining
     }
 
     private func finishCacheIfReady() {
@@ -1070,7 +1242,7 @@ final class CachingAudioResourceLoader: NSObject {
         }
     }
 
-    private static func parseContentRange(_ value: String) -> (lowerBound: Int64, upperBound: Int64, totalLength: Int64)? {
+    static func parseContentRange(_ value: String) -> (lowerBound: Int64, upperBound: Int64, totalLength: Int64)? {
         let parts = value.split(separator: " ", maxSplits: 1)
         guard parts.count == 2, parts[0].lowercased() == "bytes" else { return nil }
         let rangeAndLength = parts[1].split(separator: "/", maxSplits: 1)
@@ -1150,7 +1322,7 @@ extension CachingAudioResourceLoader: AVAssetResourceLoaderDelegate {
                 networkTask.task?.cancel()
             }
             if self.pendingRequests.isEmpty {
-                self.cancelNetworkTasks()
+                self.cancelNetworkTasks(keepingInitialPrefetch: true)
             }
             self.finishCacheIfReady()
         }

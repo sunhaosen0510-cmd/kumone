@@ -654,6 +654,15 @@ enum MusicAPI {
                        ["songid": id, "limit": limit, "offset": 0]).songs
     }
 
+    struct SimiPlaylistResponse: Decodable {
+        let playlists: [PlaylistSummary]?
+    }
+
+    static func similarPlaylists(songID: Int, limit: Int = 12) async throws -> [PlaylistSummary] {
+        try await eapi(SimiPlaylistResponse.self, "/discovery/simiPlaylist",
+                       ["songid": songID, "limit": limit, "offset": 0]).playlists ?? []
+    }
+
     // MARK: - Albums
 
     static func album(id: Int) async throws -> AlbumDetailResponse {

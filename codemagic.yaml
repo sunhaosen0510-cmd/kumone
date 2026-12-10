@@ -7,7 +7,7 @@ workflows:
       xcode: latest
       vars:
         APP_NAME: "Kumone"
-        VERSION: "0.3.38.2"
+        VERSION: "0.3.38.3"
         GITHUB_REPOSITORY: "sunhaosen0510-cmd/kumone"
     scripts:
       - name: Show toolchain versions
@@ -46,11 +46,11 @@ workflows:
           (cd /tmp/payload && zip -qry "$CM_BUILD_DIR/dist/$APP_NAME-iOS-$VERSION.ipa" Payload)
 
           cat <<'EOF' > /tmp/notes.md
-          Kumone 增强版（Enhanced Edition 0.3.38.2）更新亮点：
-          - 切歌大幅提速：修复无损偏好下解灰缓存未命中 Bug、VIP/付费专辑曲目跳过网易云往返直接起播、全网络并发预解析下 3 首
-          - 根治播到一半切歌：酷我 HEAD 文件大小拦截 60 秒假完整试听、B 站优先官方 443 CDN 并修复 fMP4(.mp4) 容器类型
-          - 新增中途断流与提前截断自动换源续播，并自动清理旧版异常缓存文件
-          - 包含 0.3.38.1 全部增强：修复 -460 风控、酷狗 FLAC/320k 优选、B 站 DASH + 自定义接口、音质角标与一键换源
+          Kumone 增强版（Enhanced Edition 0.3.38.3）更新亮点：
+          - 抖音/汽水式切歌首段预缓冲：播放时后台并发预缓下 2 首的前 512 KB（Wi-Fi 下 1 MB），5G 下切歌也接近零等待
+          - B 站冷起播提速：首包合并预读 512 KB 消除多次串行 Range 往返，并细分优选低延迟官方 CDN 镜像
+          - 首页 & 精选全面动态化：支持下拉刷新与定时/红心自动更新，新增「猜你喜欢」动态单曲、「因为你喜欢《…》」相似歌单及各模块「换一批」
+          - 新增「汽水式」播完自动续播相似歌曲（Autoplay）与漫游提前 3 首预热（均可在设置中自由开关）
           EOF
 
           BUILD_NUMBER="$BUILD_NUMBER" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
@@ -72,7 +72,7 @@ workflows:
       xcode: latest
       vars:
         APP_NAME: "Kumone"
-        VERSION: "0.3.38.2"
+        VERSION: "0.3.38.3"
         GITHUB_REPOSITORY: "sunhaosen0510-cmd/kumone"
     scripts:
       - name: Show toolchain versions
@@ -113,11 +113,11 @@ workflows:
           (cd /tmp/payload && zip -qry "$CM_BUILD_DIR/dist/$APP_NAME-iOS-$VERSION.ipa" Payload)
 
           cat <<'EOF' > /tmp/notes.md
-          Kumone 增强版（Enhanced Edition 0.3.38.2）更新亮点：
-          - 切歌大幅提速：修复无损偏好下解灰缓存未命中 Bug、VIP/付费专辑曲目跳过网易云往返直接起播、全网络并发预解析下 3 首
-          - 根治播到一半切歌：酷我 HEAD 文件大小拦截 60 秒假完整试听、B 站优先官方 443 CDN 并修复 fMP4(.mp4) 容器类型
-          - 新增中途断流与提前截断自动换源续播，并自动清理旧版异常缓存文件
-          - 包含 0.3.38.1 全部增强：修复 -460 风控、酷狗 FLAC/320k 优选、B 站 DASH + 自定义接口、音质角标与一键换源
+          Kumone 增强版（Enhanced Edition 0.3.38.3）更新亮点：
+          - 抖音/汽水式切歌首段预缓冲：播放时后台并发预缓下 2 首的前 512 KB（Wi-Fi 下 1 MB），5G 下切歌也接近零等待
+          - B 站冷起播提速：首包合并预读 512 KB 消除多次串行 Range 往返，并细分优选低延迟官方 CDN 镜像
+          - 首页 & 精选全面动态化：支持下拉刷新与定时/红心自动更新，新增「猜你喜欢」动态单曲、「因为你喜欢《…》」相似歌单及各模块「换一批」
+          - 新增「汽水式」播完自动续播相似歌曲（Autoplay）与漫游提前 3 首预热（均可在设置中自由开关）
           EOF
 
           BUILD_NUMBER="$BUILD_NUMBER" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
