@@ -251,6 +251,9 @@ final class CachingAudioResourceLoader: NSObject {
         let configuration = sessionConfiguration
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.urlCache = nil
+        if configuration.timeoutIntervalForRequest > 15 {
+            configuration.timeoutIntervalForRequest = 15
+        }
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
     }
 
@@ -1086,7 +1089,7 @@ final class CachingAudioResourceLoader: NSObject {
     static func fileExtension(for url: URL, contentType: String?) -> String? {
         let pathExtension = url.pathExtension.lowercased()
         if pathExtension == "m4s" {
-            return "m4a"
+            return "mp4"
         }
         if !pathExtension.isEmpty,
            pathExtension.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }),
@@ -1098,7 +1101,8 @@ final class CachingAudioResourceLoader: NSObject {
             .first?.lowercased()
         switch normalizedContentType {
         case "audio/mpeg", "audio/mp3": return "mp3"
-        case "audio/mp4", "audio/x-m4a", "video/mp4": return "m4a"
+        case "audio/mp4", "audio/x-m4a": return "m4a"
+        case "video/mp4": return "mp4"
         case "audio/aac": return "aac"
         case "audio/flac", "audio/x-flac": return "flac"
         case "audio/ogg": return "ogg"
@@ -1107,8 +1111,11 @@ final class CachingAudioResourceLoader: NSObject {
     }
 
     static func resourceContentType(for fileExtension: String) -> String? {
-        let normalized = fileExtension.lowercased() == "m4s" ? "m4a" : fileExtension
-        guard let type = UTType(filenameExtension: normalized),
+        let lowered = fileExtension.lowercased()
+        if lowered == "m4s" || lowered == "mp4" {
+            return UTType.mpeg4Movie.identifier
+        }
+        guard let type = UTType(filenameExtension: lowered),
               !type.isDynamic,
               type.conforms(to: .audio) else { return nil }
         return type.identifier

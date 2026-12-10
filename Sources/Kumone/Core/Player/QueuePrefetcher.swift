@@ -198,7 +198,9 @@ final class QueuePrefetcher {
         guard let http, (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
         let byteCount = Int64((try? temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         guard byteCount > 0 else { throw URLError(.zeroByteResource) }
-        if source.source.requiresUnblockEnabled, byteCount == KuwoAudioSourceProvider.placeholderByteCount {
+        if source.source.requiresUnblockEnabled,
+           byteCount == KuwoAudioSourceProvider.placeholderByteCount
+            || !AudioSourceTrackMatcher.isAcceptableFileSize(trackDurationMS: track.durationMS, byteCount: byteCount) {
             return nil
         }
         guard CachingAudioResourceLoader.canCache(contentLength: byteCount, maximumSizeMB: limitMB) else { return nil }
@@ -244,16 +246,20 @@ final class QueuePrefetcher {
     }
 
     private static func sanitized(_ fileExtension: String) -> String? {
-        let normalized = fileExtension.lowercased() == "m4s" ? "m4a" : fileExtension.lowercased()
+        let normalized = fileExtension.lowercased() == "m4s" ? "mp4" : fileExtension.lowercased()
         guard !normalized.isEmpty, normalized.count <= 10, normalized.unicodeScalars.allSatisfy(CharacterSet.alphanumerics.contains) else { return nil }
         return CachingAudioResourceLoader.resourceContentType(for: normalized) == nil ? nil : normalized
     }
 
-    /// The service's own file at the chosen quality. Known VIP / no-copyright
-    /// songs for non-VIP accounts skip straight to `resolveUnblockedSongURL`.
+    /// The service's own file at the chosen quality. Known VIP / paid-album /
+    /// no-copyright songs skip straight to `resolveUnblockedSongURL`.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
         let skipOfficialForNonVIP = await MainActor.run {
-            AccountStore.shared.vipType == 0 && !track.isCloud && (track.fee == 1 || track.noCopyright)
+            !track.isCloud && track.playability(
+                privilege: nil,
+                isLoggedIn: AccountStore.shared.isLoggedIn,
+                vipType: AccountStore.shared.vipType
+            ) != .playable
         }
         if skipOfficialForNonVIP {
             return nil

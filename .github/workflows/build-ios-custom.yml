@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (numeric dotted, e.g. 0.3.38.1)"
+        description: "Release version (numeric dotted, e.g. 0.3.38.2)"
         required: false
-        default: "0.3.38.1"
+        default: "0.3.38.2"
       publish_release:
         description: "Publish GitHub Release + altstore.json for SideStore"
         type: boolean
@@ -58,7 +58,7 @@ jobs:
           elif [[ "${GITHUB_REF_NAME}" == ios-* ]]; then
             VERSION="${GITHUB_REF_NAME#ios-}"
           else
-            VERSION="0.3.38.1"
+            VERSION="0.3.38.2"
           fi
           BUILD_NUMBER="$(git rev-list --count HEAD)"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
@@ -84,13 +84,11 @@ jobs:
       - name: Generate release notes and AltStore/SideStore source
         run: |
           cat <<'EOF' > "$RUNNER_TEMP/notes.md"
-          Kumone 增强版（Enhanced Edition）更新亮点：
-          - 修复网易云 -460 网络风控报错
-          - 酷狗直连支持 FLAC 无损 / 320k / 128k 自动优选，酷我升级多候选避占位
-          - 新增 B 站高码率 DASH 音源与可配置自定义解灰接口
-          - 并发音质优先调度 + 熔断保护 + 自动拦截 60 秒假完整试听片段
-          - Wi-Fi 预加载 VIP/解灰歌曲 + 5G/4G 轻量链接预解析 + 播放起播提速
-          - 播放页实时音质与来源角标 + 菜单一键「切换其他音源重播」
+          Kumone 增强版（Enhanced Edition 0.3.38.2）更新亮点：
+          - 切歌大幅提速：修复无损偏好下解灰缓存未命中 Bug、VIP/付费专辑曲目跳过网易云往返直接起播、全网络并发预解析下 3 首
+          - 根治播到一半切歌：酷我 HEAD 文件大小拦截 60 秒假完整试听、B 站优先官方 443 CDN 并修复 fMP4(.mp4) 容器类型
+          - 新增中途断流与提前截断自动换源续播，并自动清理旧版异常缓存文件
+          - 包含 0.3.38.1 全部增强：修复 -460 风控、酷狗 FLAC/320k 优选、B 站 DASH + 自定义接口、音质角标与一键换源
           EOF
           bash Scripts/altstore-source.sh "$VERSION" \
             "dist/$APP_NAME-iOS-$VERSION.ipa" "$RUNNER_TEMP/notes.md" \

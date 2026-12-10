@@ -23,6 +23,7 @@ actor UnblockResolutionCache {
 
     private struct Entry {
         var bySource: [AudioSourceID: (source: ResolvedAudioSource, expiresAt: Date)]
+        var exhaustiveUntil: [String: Date] = [:]
     }
 
     private var entries: [Int: Entry] = [:]
@@ -42,6 +43,7 @@ actor UnblockResolutionCache {
     ) -> ResolvedAudioSource? {
         guard var entry = entries[trackID] else { return nil }
         entry.bySource = entry.bySource.filter { $0.value.expiresAt > now }
+        entry.exhaustiveUntil = entry.exhaustiveUntil.filter { $0.value > now }
         if entry.bySource.isEmpty {
             entries.removeValue(forKey: trackID)
             return nil
@@ -59,6 +61,43 @@ actor UnblockResolutionCache {
         }
     }
 
+    func isExhaustive(
+        for trackID: Int,
+        preferredQuality: AudioQuality,
+        enabledSources: Set<AudioSourceID>,
+        strategy: UnblockStrategy,
+        now: Date = Date()
+    ) -> Bool {
+        let key = Self.exhaustiveKey(
+            preferredQuality: preferredQuality,
+            enabledSources: enabledSources,
+            strategy: strategy
+        )
+        guard let expiresAt = entries[trackID]?.exhaustiveUntil[key] else { return false }
+        if expiresAt <= now {
+            entries[trackID]?.exhaustiveUntil.removeValue(forKey: key)
+            return false
+        }
+        return true
+    }
+
+    func markExhaustive(
+        for trackID: Int,
+        preferredQuality: AudioQuality,
+        enabledSources: Set<AudioSourceID>,
+        strategy: UnblockStrategy,
+        now: Date = Date()
+    ) {
+        guard var entry = entries[trackID] else { return }
+        let key = Self.exhaustiveKey(
+            preferredQuality: preferredQuality,
+            enabledSources: enabledSources,
+            strategy: strategy
+        )
+        entry.exhaustiveUntil[key] = now.addingTimeInterval(ttl)
+        entries[trackID] = entry
+    }
+
     func store(_ source: ResolvedAudioSource, for trackID: Int, now: Date = Date()) {
         var entry = entries[trackID] ?? Entry(bySource: [:])
         entry.bySource[source.id] = (source, now.addingTimeInterval(ttl))
@@ -71,6 +110,7 @@ actor UnblockResolutionCache {
     func invalidate(trackID: Int, sourceID: AudioSourceID? = nil) {
         if let sourceID {
             entries[trackID]?.bySource.removeValue(forKey: sourceID)
+            entries[trackID]?.exhaustiveUntil.removeAll()
             if entries[trackID]?.bySource.isEmpty == true {
                 entries.removeValue(forKey: trackID)
             }
@@ -81,6 +121,15 @@ actor UnblockResolutionCache {
 
     func clear() {
         entries.removeAll()
+    }
+
+    private static func exhaustiveKey(
+        preferredQuality: AudioQuality,
+        enabledSources: Set<AudioSourceID>,
+        strategy: UnblockStrategy
+    ) -> String {
+        let sources = enabledSources.map(\.rawValue).sorted().joined(separator: ",")
+        return "\(strategy.rawValue)|\(preferredQuality.rawValue)|\(sources)"
     }
 
     private func pruneOldest() {
@@ -146,8 +195,8 @@ actor UnblockCircuitBreaker {
 /// and per-provider circuit breaking.
 enum UnblockService {
     private static let log = Logger(subsystem: "sb.moe.kumone", category: "audio-source")
-    static let defaultGraceWindowSeconds: TimeInterval = 1.5
-    static let defaultProviderTimeoutSeconds: TimeInterval = 6.5
+    static let defaultGraceWindowSeconds: TimeInterval = 0.7
+    static let defaultProviderTimeoutSeconds: TimeInterval = 4.0
 
     private static let defaultProviders: [any AudioSourceProvider] = [
         KugouAudioSourceProvider(),
@@ -204,7 +253,15 @@ enum UnblockService {
             enabledSources: enabledSources,
             excluding: attemptedSources
         ) {
-            if strategy == .fastest || cached.qualityRank >= targetRank {
+            let cacheSufficient = strategy == .fastest
+                || cached.qualityRank >= targetRank
+                || (attemptedSources.isEmpty && await cache.isExhaustive(
+                    for: track.id,
+                    preferredQuality: context.preferredQuality,
+                    enabledSources: enabledSources,
+                    strategy: strategy
+                ))
+            if cacheSufficient {
                 return Resolution(source: cached, attemptedSources: [cached.id])
             }
         }
@@ -290,6 +347,14 @@ enum UnblockService {
                         let reachedTarget = (best?.qualityRank ?? 0) >= targetRank
                         if strategy == .fastest || reachedTarget || pendingProviders == 0 {
                             group.cancelAll()
+                            if attemptedSources.isEmpty, best != nil {
+                                await cache.markExhaustive(
+                                    for: track.id,
+                                    preferredQuality: context.preferredQuality,
+                                    enabledSources: enabledSources,
+                                    strategy: strategy
+                                )
+                            }
                             return makeResolution(best: best, failedOrEmpty: completedUnsuccessful)
                         }
 
@@ -305,6 +370,14 @@ enum UnblockService {
                         completedUnsuccessful.insert(sourceID)
                         if pendingProviders == 0 {
                             group.cancelAll()
+                            if attemptedSources.isEmpty, best != nil {
+                                await cache.markExhaustive(
+                                    for: track.id,
+                                    preferredQuality: context.preferredQuality,
+                                    enabledSources: enabledSources,
+                                    strategy: strategy
+                                )
+                            }
                             return makeResolution(best: best, failedOrEmpty: completedUnsuccessful)
                         }
                     }
@@ -312,37 +385,65 @@ enum UnblockService {
                 case .graceExpired:
                     if best != nil {
                         group.cancelAll()
+                        if attemptedSources.isEmpty {
+                            await cache.markExhaustive(
+                                for: track.id,
+                                preferredQuality: context.preferredQuality,
+                                enabledSources: enabledSources,
+                                strategy: strategy
+                            )
+                        }
                         return makeResolution(best: best, failedOrEmpty: completedUnsuccessful)
                     }
                 }
             }
 
+            if attemptedSources.isEmpty, best != nil, !Task.isCancelled {
+                await cache.markExhaustive(
+                    for: track.id,
+                    preferredQuality: context.preferredQuality,
+                    enabledSources: enabledSources,
+                    strategy: strategy
+                )
+            }
             return makeResolution(best: best, failedOrEmpty: completedUnsuccessful)
         }
     }
 
-    /// Lightweight URL-only pre-resolution for upcoming tracks (usable on 5G/4G
-    /// without downloading audio bytes).
+    /// Lightweight URL-only pre-resolution for upcoming tracks (usable on both
+    /// Wi-Fi and 5G/4G without downloading audio bytes).
     static func warmup(
         _ track: Track,
         enabledSources: Set<AudioSourceID>,
         context: AudioSourceResolveContext,
-        strategy: UnblockStrategy = .qualityFirst
+        strategy: UnblockStrategy = .qualityFirst,
+        cache: UnblockResolutionCache = .shared
     ) async {
         guard !Task.isCancelled else { return }
-        if await UnblockResolutionCache.shared.bestCached(
+        if let cached = await cache.bestCached(
             for: track.id,
             enabledSources: enabledSources,
             excluding: []
-        ) != nil {
-            return
+        ) {
+            let targetRank = min(context.preferredQuality.qualityRank, AudioQuality.lossless.qualityRank)
+            if strategy == .fastest
+                || cached.qualityRank >= targetRank
+                || await cache.isExhaustive(
+                    for: track.id,
+                    preferredQuality: context.preferredQuality,
+                    enabledSources: enabledSources,
+                    strategy: strategy
+                ) {
+                return
+            }
         }
         _ = await resolve(
             track,
             enabledSources: enabledSources,
             excluding: [],
             context: context,
-            strategy: strategy
+            strategy: strategy,
+            cache: cache
         )
     }
 

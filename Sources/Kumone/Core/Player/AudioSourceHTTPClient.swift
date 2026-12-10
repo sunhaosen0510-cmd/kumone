@@ -95,6 +95,36 @@ struct AudioSourceClient: Sendable {
         return try await execute(request, source: source, operation: operation)
     }
 
+    func headContentLength(
+        for url: URL,
+        source: AudioSourceID,
+        operation: String = "head-size",
+        userAgent: String = "Mozilla/5.0",
+        headers: [String: String] = [:],
+        timeoutInterval: TimeInterval = 3.5
+    ) async -> Int64? {
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = timeoutInterval
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode)
+            else { return nil }
+            if let raw = http.value(forHTTPHeaderField: "Content-Length"),
+               let length = Int64(raw), length > 0 {
+                return length
+            }
+            return http.expectedContentLength > 0 ? http.expectedContentLength : nil
+        } catch {
+            return nil
+        }
+    }
+
     private func execute(
         _ request: URLRequest,
         source: AudioSourceID,

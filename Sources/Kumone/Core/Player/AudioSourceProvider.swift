@@ -247,14 +247,14 @@ enum AudioSourceTrackMatcher {
               abs(durationMS - track.durationMS) <= maxDurationDeltaMS
         else { return nil }
 
-        let cleanedTitle = strippingHTMLTags(videoTitle)
+        let cleanedTitle = decodeHTMLEntities(strippingHTMLTags(videoTitle))
         guard !hasVersionConflict(original: track.name, candidate: cleanedTitle),
               !hasVideoNoiseConflict(original: track.name, candidate: cleanedTitle)
         else { return nil }
 
-        let expectedCore = normalized(strippingParentheticalDecorations(track.name))
-        let expectedRaw = normalized(track.name)
-        let candidateNormalized = normalized(cleanedTitle)
+        let expectedCore = normalizedForVideoMatch(strippingParentheticalDecorations(track.name))
+        let expectedRaw = normalizedForVideoMatch(track.name)
+        let candidateNormalized = normalizedForVideoMatch(cleanedTitle)
         guard !expectedCore.isEmpty,
               candidateNormalized.contains(expectedCore) || candidateNormalized.contains(expectedRaw)
         else { return nil }
@@ -262,7 +262,7 @@ enum AudioSourceTrackMatcher {
         let expectedArtistTokens = track.artists.flatMap { artistMatchTokens(for: $0.name) }
         guard !expectedArtistTokens.isEmpty else { return nil }
 
-        let authorNormalized = normalized(author)
+        let authorNormalized = normalized(decodeHTMLEntities(author))
         let combinedNormalized = candidateNormalized + " " + authorNormalized
         let artistMatched = expectedArtistTokens.contains { token in
             !token.isEmpty && combinedNormalized.contains(token)
@@ -306,6 +306,28 @@ enum AudioSourceTrackMatcher {
             return false
         }
         return true
+    }
+
+    /// Rejects disguised 30s / 60s VIP trial files (such as Kuwo's ~960 KB MP3
+    /// previews for 4-minute songs) by verifying a realistic minimum byte rate
+    /// (~80 kbps = 10,000 bytes/sec) relative to the track's full duration.
+    static func isAcceptableFileSize(trackDurationMS: Int, byteCount: Int64?) -> Bool {
+        guard trackDurationMS >= 90_000, let byteCount, byteCount > 0 else {
+            return true
+        }
+        let durationSeconds = Double(trackDurationMS) / 1_000.0
+        let minimumExpectedBytes = Int64(durationSeconds * 9_500.0)
+        return byteCount >= minimumExpectedBytes
+    }
+
+    static func decodeHTMLEntities(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
     }
 
     // MARK: - Title & Artist Helpers
@@ -512,6 +534,14 @@ enum AudioSourceTrackMatcher {
     private static func foldedLowercased(_ value: String) -> String {
         value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
             .lowercased()
+    }
+
+    private static func normalizedForVideoMatch(_ value: String) -> String {
+        let canonical = foldedLowercased(value)
+            .replacingOccurrences(of: "going to", with: "gonna")
+            .replacingOccurrences(of: "want to", with: "wanna")
+            .replacingOccurrences(of: "got to", with: "gotta")
+        return normalized(canonical)
     }
 
     private static func normalized(_ value: String) -> String {

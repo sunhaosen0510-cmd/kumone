@@ -71,6 +71,12 @@ struct AudioSourceTrackMatcherTests {
         #expect(!AudioSourceTrackMatcher.isAcceptableResolvedDuration(trackDurationMS: 200_000, resolvedDurationMS: 30_000))
         #expect(AudioSourceTrackMatcher.isAcceptableResolvedDuration(trackDurationMS: 205_000, resolvedDurationMS: 204_000))
         #expect(AudioSourceTrackMatcher.isAcceptableResolvedDuration(trackDurationMS: 205_000, resolvedDurationMS: nil))
+
+        // Rejects disguised 60-second VIP preview MP3 (~961 KB for a 4m33s track)
+        #expect(!AudioSourceTrackMatcher.isAcceptableFileSize(trackDurationMS: 273_000, byteCount: 961_483))
+        #expect(AudioSourceTrackMatcher.isAcceptableFileSize(trackDurationMS: 242_000, byteCount: 3_866_774))
+        #expect(AudioSourceTrackMatcher.isAcceptableFileSize(trackDurationMS: 242_000, byteCount: nil))
+        #expect(AudioSourceTrackMatcher.isAcceptableFileSize(trackDurationMS: 45_000, byteCount: 400_000))
     }
 
     @Test func scoresBilibiliVideoCandidatesStrictly() throws {
@@ -83,6 +89,19 @@ struct AudioSourceTrackMatcherTests {
             durationMS: 243_000
         )
         #expect(validScore != nil)
+
+        // Handles HTML entities (&#x27;) and colloquial contractions ("Gonna" vs "Going to")
+        let westlife = try makeTrack(
+            name: "Nothing's Going to Change My Love for You",
+            artist: "Westlife",
+            durationMS: 229_000
+        )
+        #expect(AudioSourceTrackMatcher.scoreVideo(
+            track: westlife,
+            videoTitle: "「西城男孩」Nothing&#x27;s Gonna Change My Love For You - Westlife【Hi-Res】",
+            author: "MusicHD",
+            durationMS: 229_000
+        ) != nil)
 
         // Rejects long compilation / MV video (> 10s delta)
         #expect(AudioSourceTrackMatcher.scoreVideo(

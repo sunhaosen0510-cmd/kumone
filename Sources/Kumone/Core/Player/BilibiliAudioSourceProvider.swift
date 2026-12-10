@@ -17,7 +17,7 @@ actor BilibiliSessionStore {
             operation: "buvid",
             userAgent: BilibiliAudioSourceProvider.userAgent,
             headers: ["Referer": BilibiliAudioSourceProvider.referer],
-            timeoutInterval: 5
+            timeoutInterval: 3.5
         )
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let dataObject = object["data"] as? [String: Any],
@@ -65,7 +65,7 @@ struct BilibiliAudioSourceProvider: AudioSourceProvider {
         let query = AudioSourceTrackMatcher.keyword(for: track)
             .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
         let searchURL = "https://api.bilibili.com/x/web-interface/search/type"
-            + "?search_type=video&keyword=\(query)&page=1&page_size=15"
+            + "?search_type=video&keyword=\(query)&page=1&page_size=12"
 
         let searchData = try await httpClient.data(
             from: searchURL,
@@ -73,7 +73,7 @@ struct BilibiliAudioSourceProvider: AudioSourceProvider {
             operation: "search",
             userAgent: Self.userAgent,
             headers: requestHeaders,
-            timeoutInterval: 6
+            timeoutInterval: 3.5
         )
 
         guard let searchObj = try JSONSerialization.jsonObject(with: searchData) as? [String: Any],
@@ -100,7 +100,7 @@ struct BilibiliAudioSourceProvider: AudioSourceProvider {
         }
         .sorted { $0.score > $1.score }
 
-        for candidate in candidates.prefix(4) {
+        for candidate in candidates.prefix(2) {
             guard !Task.isCancelled else { return nil }
             if let resolved = await resolveDashAudio(
                 bvid: candidate.bvid,
@@ -127,7 +127,7 @@ struct BilibiliAudioSourceProvider: AudioSourceProvider {
             operation: "view",
             userAgent: Self.userAgent,
             headers: headers,
-            timeoutInterval: 5
+            timeoutInterval: 3.0
         ) else { return nil }
 
         guard let viewObj = try? JSONSerialization.jsonObject(with: viewData) as? [String: Any],
@@ -154,7 +154,7 @@ struct BilibiliAudioSourceProvider: AudioSourceProvider {
             operation: "playurl",
             userAgent: Self.userAgent,
             headers: headers,
-            timeoutInterval: 5
+            timeoutInterval: 3.0
         ) else { return nil }
 
         guard let playObj = try? JSONSerialization.jsonObject(with: playData) as? [String: Any],
@@ -179,7 +179,10 @@ struct BilibiliAudioSourceProvider: AudioSourceProvider {
             headers: playbackHeaders,
             qualityLevel: selected.qualityLevel,
             bitrateKbps: selected.bitrateKbps,
-            fileExtension: "m4a",
+            // Bilibili DASH audio (.m4s) is fragmented MP4 (`ftyp+moov+sidx+moof+mdat`);
+            // declaring `.mp4` (`public.mpeg-4`) prevents AVPlayer from stopping at the
+            // first fragment boundary as happens when labeled `com.apple.m4a-audio`.
+            fileExtension: "mp4",
             durationMS: resolvedDurationMS
         )
     }
@@ -214,14 +217,53 @@ struct BilibiliAudioSourceProvider: AudioSourceProvider {
         }
     }
 
+    /// Prefers official standard-port (:443) `upos-*.bilivideo.com` CDN mirrors
+    /// over P2P / non-standard port (:8082) `mcdn.bilivideo.cn` / `szbdyd.com`
+    /// edge nodes that frequently stall or get dropped by routers and proxies.
+    static func preferredCDNURL(from item: [String: Any]) -> URL? {
+        var rawCandidates: [String] = []
+        if let backups = item["backupUrl"] as? [String] {
+            rawCandidates.append(contentsOf: backups)
+        }
+        if let backups = item["backup_url"] as? [String] {
+            rawCandidates.append(contentsOf: backups)
+        }
+        if let base = item["baseUrl"] as? String {
+            rawCandidates.append(base)
+        }
+        if let base = item["base_url"] as? String {
+            rawCandidates.append(base)
+        }
+
+        let urls = rawCandidates.compactMap { raw -> URL? in
+            let upgraded = raw.replacingOccurrences(of: "http://", with: "https://")
+            return URL(string: upgraded)
+        }
+        guard !urls.isEmpty else { return nil }
+
+        return urls.max { lhs, rhs in
+            cdnPreferenceScore(lhs) < cdnPreferenceScore(rhs)
+        }
+    }
+
+    private static func cdnPreferenceScore(_ url: URL) -> Int {
+        let host = (url.host ?? "").lowercased()
+        let isNonStandardPort = (url.port != nil && url.port != 443 && url.port != 80)
+        let isP2PNode = host.contains("mcdn.bilivideo") || host.contains("szbdyd.com") || host.hasPrefix("xy")
+        if !isP2PNode && !isNonStandardPort && host.contains("upos-") {
+            return 100
+        }
+        if !isP2PNode && !isNonStandardPort {
+            return 70
+        }
+        if !isNonStandardPort {
+            return 30
+        }
+        return 10
+    }
+
     private static func parseDashStream(_ item: [String: Any], isFlac: Bool) -> DashAudioSelection? {
-        let rawURL = (item["baseUrl"] as? String)
-            ?? (item["base_url"] as? String)
-            ?? (item["backupUrl"] as? [String])?.first
-            ?? (item["backup_url"] as? [String])?.first
-        guard let rawURL,
-              let url = URL(string: rawURL.replacingOccurrences(of: "http://", with: "https://"))
-        else { return nil }
+        guard let url = preferredCDNURL(from: item) else { return nil }
 
         let streamID = item["id"] as? Int ?? 0
         let bandwidth = item["bandwidth"] as? Int ?? 0
@@ -244,7 +286,7 @@ struct BilibiliAudioSourceProvider: AudioSourceProvider {
         } else {
             qualityLevel = ResolvedAudioSource.inferredQualityLevel(
                 bitrateKbps: bitrateKbps,
-                fileExtension: "m4a"
+                fileExtension: "mp4"
             ) ?? AudioQuality.higher.rawValue
             switch streamID {
             case 30280: priority = 300

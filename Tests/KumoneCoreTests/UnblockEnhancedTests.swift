@@ -54,15 +54,48 @@ private final class MockAudioURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+private final class CallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+
+    func increment() {
+        lock.lock()
+        storage += 1
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
 private struct StubProvider: AudioSourceProvider {
     let id: AudioSourceID
     let delayMS: UInt64
     let result: ResolvedAudioSource?
     let shouldThrow: Bool
+    let counter: CallCounter?
+
+    init(
+        id: AudioSourceID,
+        delayMS: UInt64,
+        result: ResolvedAudioSource?,
+        shouldThrow: Bool,
+        counter: CallCounter? = nil
+    ) {
+        self.id = id
+        self.delayMS = delayMS
+        self.result = result
+        self.shouldThrow = shouldThrow
+        self.counter = counter
+    }
 
     var displayName: String { id.displayName }
 
     func resolve(track: Track, context: AudioSourceResolveContext) async throws -> ResolvedAudioSource? {
+        counter?.increment()
         if delayMS > 0 {
             try await Task.sleep(nanoseconds: delayMS * 1_000_000)
         }
@@ -186,6 +219,12 @@ struct UnblockEnhancedTests {
                                         "SONGNAME": "Nothing&#39;s Going to Change",
                                         "ARTIST": "Westlife",
                                         "DURATION": "229"
+                                    ],
+                                    [
+                                        "MUSICRID": "MUSIC_333",
+                                        "SONGNAME": "Nothing&#39;s Going to Change",
+                                        "ARTIST": "Westlife",
+                                        "DURATION": "229"
                                     ]
                                 ]
                             ]
@@ -193,21 +232,27 @@ struct UnblockEnhancedTests {
                     ]
                 ])
             }
+            if request.httpMethod == "HEAD" {
+                let length = url.absoluteString.contains("trial60s") ? "961483" : "3680000"
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Length": length]
+                )!
+                return (response, Data())
+            }
             if url.absoluteString.contains("111") {
-                if url.absoluteString.contains("convert_url3") {
-                    return try httpJSONResponse(for: url, json: [
-                        "code": 200,
-                        "url": "https://kw.test/nf/resource/n1/placeholder.mp3"
-                    ])
-                }
-                let data = Data("url=https://kw.test/nf/resource/n1/placeholder.mp3".utf8)
+                let data = Data("https://kw.test/nf/resource/n1/placeholder.mp3".utf8)
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, data)
             }
-            if url.absoluteString.contains("222"), url.absoluteString.contains("convert_url3") {
-                return try httpJSONResponse(for: url, json: [
-                    "code": 200,
-                    "url": "https://kw.test/resource/30106/full320.mp3"
-                ])
+            if url.absoluteString.contains("222") {
+                let data = Data("https://kw.test/resource/30106/trial60s.mp3".utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, data)
+            }
+            if url.absoluteString.contains("333") {
+                let data = Data("https://kw.test/resource/30106/full.mp3".utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, data)
             }
             return try httpJSONResponse(for: url, json: ["code": 404], status: 404)
         }
@@ -219,9 +264,10 @@ struct UnblockEnhancedTests {
             context: AudioSourceResolveContext(preferredQuality: .exhigh)
         ))
 
-        #expect(resolved.url.absoluteString == "https://kw.test/resource/30106/full320.mp3")
-        #expect(resolved.bitrateKbps == 320)
-        #expect(resolved.qualityLevel == AudioQuality.exhigh.rawValue)
+        #expect(resolved.url.absoluteString == "https://kw.test/resource/30106/full.mp3")
+        #expect(resolved.byteCount == 3_680_000)
+        #expect(resolved.bitrateKbps == 128)
+        #expect(resolved.qualityLevel == AudioQuality.standard.rawValue)
     }
 
     @Test func bilibiliResolvesDashAudioWithRefererAndM4AExtension() async throws {
@@ -269,12 +315,15 @@ struct UnblockEnhancedTests {
                                 [
                                     "id": 30232,
                                     "bandwidth": 132_000,
-                                    "baseUrl": "https://upos.bilivideo.com/audio-30232.m4s"
+                                    "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/audio-30232.m4s"
                                 ],
                                 [
                                     "id": 30280,
                                     "bandwidth": 192_000,
-                                    "baseUrl": "https://upos.bilivideo.com/audio-30280.m4s"
+                                    "baseUrl": "https://xy12x34x56x78xy.mcdn.bilivideo.cn:8082/audio-30280.m4s",
+                                    "backupUrl": [
+                                        "https://upos-sz-mirrorcos.bilivideo.com/audio-30280.m4s"
+                                    ]
                                 ]
                             ]
                         ]
@@ -292,9 +341,9 @@ struct UnblockEnhancedTests {
             context: AudioSourceResolveContext(preferredQuality: .lossless)
         ))
 
-        #expect(resolved.url.absoluteString == "https://upos.bilivideo.com/audio-30280.m4s")
+        #expect(resolved.url.absoluteString == "https://upos-sz-mirrorcos.bilivideo.com/audio-30280.m4s")
         #expect(resolved.headers["Referer"] == BilibiliAudioSourceProvider.referer)
-        #expect(resolved.fileExtension == "m4a")
+        #expect(resolved.fileExtension == "mp4")
         #expect(resolved.bitrateKbps == 192)
     }
 
@@ -393,15 +442,76 @@ struct UnblockEnhancedTests {
     }
 
     @Test func resourceLoaderMapsM4SToMPEG4AudioAndWarmupPermitsCellular() {
-        let dashURL = URL(string: "https://upos.bilivideo.com/track-30280.m4s?token=abc")!
-        #expect(CachingAudioResourceLoader.fileExtension(for: dashURL, contentType: "audio/mp4") == "m4a")
+        let dashURL = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/track-30280.m4s?token=abc")!
+        #expect(CachingAudioResourceLoader.fileExtension(for: dashURL, contentType: "audio/mp4") == "mp4")
         let m4sContentType = CachingAudioResourceLoader.resourceContentType(for: "m4s")
-        #expect(m4sContentType != nil)
-        #expect(m4sContentType == CachingAudioResourceLoader.resourceContentType(for: "m4a"))
+        #expect(m4sContentType == "public.mpeg-4")
+        #expect(m4sContentType == CachingAudioResourceLoader.resourceContentType(for: "mp4"))
 
         let cellular = DownloadNetworkState(connected: true, expensive: true, constrained: false)
         #expect(!QueuePrefetcher.permits(network: cellular, lowPower: false))
         #expect(QueuePrefetcher.permitsURLWarmup(network: cellular, lowPower: false))
         #expect(!QueuePrefetcher.permitsURLWarmup(network: cellular, lowPower: true))
+    }
+
+    @Test func exhaustiveCacheServesBestAvailableQualityImmediatelyUnderLosslessPreference() async throws {
+        let track = try makeSampleTrack(id: 9901, name: "Cached Track", artist: "Artist", durationMS: 210_000)
+        let counter = CallCounter()
+        let only320 = StubProvider(
+            id: .kugou,
+            delayMS: 10,
+            result: ResolvedAudioSource(
+                id: .kugou,
+                displayName: "酷狗音乐",
+                url: URL(string: "https://kugou.test/320.mp3")!,
+                qualityLevel: AudioQuality.exhigh.rawValue,
+                bitrateKbps: 320
+            ),
+            shouldThrow: false,
+            counter: counter
+        )
+        let emptyKuwo = StubProvider(id: .kuwo, delayMS: 15, result: nil, shouldThrow: false, counter: counter)
+        let cache = UnblockResolutionCache()
+        let breaker = UnblockCircuitBreaker()
+        let context = AudioSourceResolveContext(preferredQuality: .lossless)
+
+        let first = await UnblockService.resolve(
+            track,
+            enabledSources: [.kugou, .kuwo],
+            excluding: [],
+            context: context,
+            strategy: .qualityFirst,
+            graceWindowSeconds: 0.3,
+            providers: [only320, emptyKuwo],
+            cache: cache,
+            circuitBreaker: breaker
+        )
+        #expect(first.source?.bitrateKbps == 320)
+        #expect(counter.count == 2)
+
+        // Second lookup with the same lossless preference must hit cache immediately
+        // without re-probing providers even though 320k < lossless.
+        let second = await UnblockService.resolve(
+            track,
+            enabledSources: [.kugou, .kuwo],
+            excluding: [],
+            context: context,
+            strategy: .qualityFirst,
+            graceWindowSeconds: 0.3,
+            providers: [only320, emptyKuwo],
+            cache: cache,
+            circuitBreaker: breaker
+        )
+        #expect(second.source?.url.absoluteString == "https://kugou.test/320.mp3")
+        #expect(counter.count == 2)
+
+        // Invalidating the source clears the exhaustive flag so failover re-probes.
+        await cache.invalidate(trackID: track.id, sourceID: .kugou)
+        #expect(!(await cache.isExhaustive(
+            for: track.id,
+            preferredQuality: .lossless,
+            enabledSources: [.kugou, .kuwo],
+            strategy: .qualityFirst
+        )))
     }
 }

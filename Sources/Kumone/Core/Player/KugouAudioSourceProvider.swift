@@ -14,12 +14,12 @@ struct KugouAudioSourceProvider: AudioSourceProvider {
     func resolve(track: Track, context: AudioSourceResolveContext) async throws -> ResolvedAudioSource? {
         let query = AudioSourceTrackMatcher.keyword(for: track)
             .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        let searchURL = "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=\(query)&page=1&pagesize=15"
+        let searchURL = "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=\(query)&page=1&pagesize=12"
         let data = try await httpClient.data(
             from: searchURL,
             source: id,
             operation: "search",
-            timeoutInterval: 6
+            timeoutInterval: 3.5
         )
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let dataObject = object["data"] as? [String: Any],
@@ -67,17 +67,39 @@ struct KugouAudioSourceProvider: AudioSourceProvider {
         }
         .sorted { $0.score > $1.score }
 
-        for candidate in candidates.prefix(6) {
-            guard !Task.isCancelled else { return nil }
-            if let resolved = await resolveBestHash(for: candidate, track: track) {
-                return resolved
+        let topCandidates = Array(candidates.prefix(3))
+        guard !topCandidates.isEmpty else { return nil }
+
+        // Probe top 3 candidates concurrently (instead of serial loop) so locked
+        // primary entries never delay alternate free FLAC/320k copies.
+        return await withTaskGroup(of: (Int, ResolvedAudioSource?).self) { group in
+            for (rankIndex, candidate) in topCandidates.enumerated() {
+                group.addTask {
+                    let resolved = await self.resolveBestHash(for: candidate, track: track)
+                    return (rankIndex, resolved)
+                }
             }
+
+            var best: (rankIndex: Int, source: ResolvedAudioSource)?
+            for await (rankIndex, resolved) in group {
+                guard let resolved else { continue }
+                if let current = best {
+                    if resolved.qualityRank > current.source.qualityRank
+                        || (resolved.qualityRank == current.source.qualityRank && rankIndex < current.rankIndex) {
+                        best = (rankIndex, resolved)
+                    }
+                } else {
+                    best = (rankIndex, resolved)
+                }
+                if resolved.qualityRank >= min(context.preferredQuality.qualityRank, AudioQuality.lossless.qualityRank) {
+                    group.cancelAll()
+                    return resolved
+                }
+            }
+            return best?.source
         }
-        return nil
     }
 
-    /// Probes the candidate's ordered quality hashes concurrently (at most 3 fast
-    /// requests over keep-alive) and returns the highest-quality valid full stream.
     private func resolveBestHash(for candidate: Candidate, track: Track) async -> ResolvedAudioSource? {
         if candidate.hashes.count == 1, let only = candidate.hashes.first {
             return await resolveStream(hashSpec: only, albumID: candidate.albumID, track: track)
@@ -86,7 +108,7 @@ struct KugouAudioSourceProvider: AudioSourceProvider {
         return await withTaskGroup(of: (Int, ResolvedAudioSource?).self) { group in
             for (index, hashSpec) in candidate.hashes.enumerated() {
                 group.addTask {
-                    let result = await resolveStream(
+                    let result = await self.resolveStream(
                         hashSpec: hashSpec,
                         albumID: candidate.albumID,
                         track: track
@@ -99,7 +121,6 @@ struct KugouAudioSourceProvider: AudioSourceProvider {
             for await (index, resolved) in group {
                 if let resolved {
                     results.append((index, resolved))
-                    // Index 0 is the highest-tier requested hash; return immediately once it lands.
                     if index == 0 {
                         group.cancelAll()
                         return resolved
@@ -124,7 +145,7 @@ struct KugouAudioSourceProvider: AudioSourceProvider {
             from: streamURL,
             source: id,
             operation: "resolve-stream",
-            timeoutInterval: 5
+            timeoutInterval: 3.0
         ) else { return nil }
 
         guard let object = try? JSONSerialization.jsonObject(with: streamData) as? [String: Any] else {
@@ -150,15 +171,22 @@ struct KugouAudioSourceProvider: AudioSourceProvider {
             return nil
         }
 
+        let fileSize = (object["fileSize"] as? Int64)
+            ?? (object["fileSize"] as? Int).map(Int64.init)
+            ?? Int64((object["fileSize"] as? String) ?? "")
+        guard AudioSourceTrackMatcher.isAcceptableFileSize(
+            trackDurationMS: track.durationMS,
+            byteCount: fileSize
+        ) else {
+            return nil
+        }
+
         let rawBitrate = (object["bitRate"] as? Int)
             ?? Int((object["bitRate"] as? String) ?? "")
         let bitrateKbps: Int? = rawBitrate.map { $0 > 10_000 ? $0 / 1_000 : $0 } ?? hashSpec.fallbackBitrateKbps
         let extName = (object["extName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let fileExtension = (extName?.isEmpty == false ? extName : nil)
             ?? (url.pathExtension.isEmpty ? hashSpec.fallbackExtension : url.pathExtension.lowercased())
-        let fileSize = (object["fileSize"] as? Int64)
-            ?? (object["fileSize"] as? Int).map(Int64.init)
-            ?? Int64((object["fileSize"] as? String) ?? "")
 
         let qualityLevel = ResolvedAudioSource.inferredQualityLevel(
             bitrateKbps: bitrateKbps,

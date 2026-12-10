@@ -194,6 +194,7 @@ final class PlayerService: ObservableObject {
     }
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var failedToEndObserver: NSObjectProtocol?
     private var audioResourceLoader: CachingAudioResourceLoader?
     private var pendingAudioResourceLoader: CachingAudioResourceLoader?
     private var audioCacheLease: UUID?
@@ -241,8 +242,9 @@ final class PlayerService: ObservableObject {
 
     /// Fills the cache with the next few songs while the network is free.
     private let queuePrefetcher = QueuePrefetcher()
-    /// Lightweight URL-only pre-resolution on cellular networks (zero audio bytes).
+    /// Lightweight URL-only pre-resolution on both Wi-Fi and cellular networks (zero audio bytes).
     private var urlWarmupTask: Task<Void, Never>?
+    private var urlWarmupSignature = ""
     private var prefetchObservations: Set<AnyCancellable> = []
     private var prefetchUpdateScheduled = false
 
@@ -688,6 +690,53 @@ final class PlayerService: ObservableObject {
     }
 
     private func handleItemEnded() {
+        // Guard against premature EOF on an unblocked stream (for example a
+        // truncated CDN response or a disguised 60s preview clip). Instead of
+        // cutting the song short and skipping ahead, evict the bad source and
+        // seamlessly fail over to another provider at the same timestamp.
+        if isPlaying,
+           !isTrial,
+           let track = currentTrack,
+           let activeUnblockName = unblockSource,
+           track.duration >= 90 {
+            let played = max(progress, livePlaybackTime)
+            if played > 1, played < track.duration * 0.72, (track.duration - played) > 25 {
+                let failedSourceID = currentUnblockSourceID
+                    ?? AudioSourceID.allCases.first(where: { $0.displayName == activeUnblockName })
+                if let failedSourceID {
+                    attemptedUnblockSources.insert(failedSourceID)
+                }
+                let remaining = SettingsManager.shared.enabledAudioSourceIDs.subtracting(attemptedUnblockSources)
+                if !remaining.isEmpty {
+                    let generation = resolveGeneration
+                    itemStatusObservation?.invalidate()
+                    itemStatusObservation = nil
+                    currentUnblockSourceID = nil
+                    unblockSource = nil
+                    unblockBitrateKbps = nil
+                    servedQuality = nil
+                    engine.replaceCurrentItem(with: nil)
+                    releaseCurrentPlaybackResources()
+                    AudioSpectrum.shared.beginPreparing()
+                    Task {
+                        try? await AudioCache.shared.remove(trackID: track.id)
+                        await UnblockService.invalidateCache(trackID: track.id, sourceID: failedSourceID)
+                        let loaded = await resolveAndLoadUnblocked(
+                            track,
+                            generation: generation,
+                            requiresActivePlayback: true,
+                            resumeAt: played
+                        )
+                        guard generation == resolveGeneration else { return }
+                        if !loaded, isPlaying {
+                            advanceToNext(userInitiated: false)
+                        }
+                    }
+                    return
+                }
+            }
+        }
+
         scrobbleIfNeeded(completed: true)
 
         if sleepTimer.consumeEndOfCurrentTrack() {
@@ -837,10 +886,38 @@ final class PlayerService: ObservableObject {
         }
     }
 
-    private func shouldUpgradeLegacyUnblockCache(_ cached: AudioCacheEntry) -> Bool {
+    private func isKnownRestrictedTrack(_ track: Track) -> Bool {
+        !track.isCloud && track.playability(
+            privilege: nil,
+            isLoggedIn: AccountStore.shared.isLoggedIn,
+            vipType: AccountStore.shared.vipType
+        ) != .playable
+    }
+
+    private func shouldUpgradeLegacyUnblockCache(_ cached: AudioCacheEntry, for track: Track) -> Bool {
         guard !usesOfflineQueue,
-              cached.metadata.source.requiresUnblockEnabled,
-              cached.metadata.servedQuality == nil,
+              cached.metadata.source.requiresUnblockEnabled
+        else { return false }
+
+        // Purge disguised 60s trial clips (e.g. Kuwo 961 KB preview) cached by
+        // earlier versions so full-length playback is re-resolved automatically.
+        if !AudioSourceTrackMatcher.isAcceptableFileSize(
+            trackDurationMS: track.durationMS,
+            byteCount: cached.metadata.byteCount
+        ) {
+            Task { try? await AudioCache.shared.remove(trackID: track.id) }
+            return true
+        }
+
+        // Purge fragmented MP4 Bilibili streams saved with the old `.m4a`
+        // extension (v0.3.38.1), which caused CoreMedia early EOF cutoffs.
+        if cached.metadata.source == .unblock(AudioSourceID.bilibili.displayName),
+           cached.fileURL.pathExtension.lowercased() == "m4a" {
+            Task { try? await AudioCache.shared.remove(trackID: track.id) }
+            return true
+        }
+
+        guard cached.metadata.servedQuality == nil,
               SettingsManager.shared.audioQuality.qualityRank >= AudioQuality.exhigh.qualityRank
         else { return false }
         return true
@@ -856,9 +933,7 @@ final class PlayerService: ObservableObject {
         let quality = SettingsManager.shared.audioQuality.rawValue
         let allowsUnblock = SettingsManager.shared.canResolveUnblockedTracks
         let cacheEnabled = SettingsManager.shared.enableAudioCache && !skipsLocalCopies
-        let isKnownNonVIPRestricted = AccountStore.shared.vipType == 0
-            && !track.isCloud
-            && (track.fee == 1 || track.noCopyright)
+        let isKnownRestricted = isKnownRestrictedTrack(track)
         lastResolveFailure = nil
         lastRefusalCode = nil
 
@@ -871,15 +946,15 @@ final class PlayerService: ObservableObject {
 
         if cacheEnabled {
             do {
-                // For non-VIP accounts playing tracks already known to require VIP
-                // or lacking copyright, serve a valid cached unblock copy right away
-                // instead of waiting for NetEase to refuse it first.
-                let fastAllowsUnblock = isKnownNonVIPRestricted && allowsUnblock
+                // For tracks already known to require VIP, album purchase, or
+                // lacking copyright, serve a valid cached unblock copy right
+                // away instead of waiting for NetEase to refuse it first.
+                let fastAllowsUnblock = isKnownRestricted && allowsUnblock
                 if let cached = try await AudioCache.shared.entry(
                     for: track.id,
                     requestedQuality: quality,
                     allowsUnblock: fastAllowsUnblock
-                ), !shouldUpgradeLegacyUnblockCache(cached) {
+                ), !shouldUpgradeLegacyUnblockCache(cached, for: track) {
                     guard generation == resolveGeneration else { return }
                     let lease = await AudioCache.shared.retain(cached)
                     guard generation == resolveGeneration else {
@@ -914,37 +989,31 @@ final class PlayerService: ObservableObject {
             return
         }
 
-        // Speculatively start third-party resolution in parallel with the
-        // official URL request when a non-VIP account plays a VIP/no-copyright
-        // track, eliminating a full round trip of waiting.
-        var speculativeUnblockTask: Task<UnblockService.Resolution, Never>?
-        if isKnownNonVIPRestricted, allowsUnblock {
-            let enabledSources = SettingsManager.shared.enabledAudioSourceIDs
-            let excluded = attemptedUnblockSources
-            let context = SettingsManager.shared.currentAudioSourceContext()
-            let strategy = SettingsManager.shared.unblockStrategy
-            speculativeUnblockTask = Task {
-                await UnblockService.resolve(
-                    track,
-                    enabledSources: enabledSources,
-                    excluding: excluded,
-                    context: context,
-                    strategy: strategy
-                )
+        // For known VIP-only, paid-album, or no-copyright tracks, go straight
+        // to third-party sources (hitting UnblockResolutionCache in <1 ms when
+        // warmed up) instead of paying a 1-2 s NetEase round trip upfront.
+        // Only fall back to NetEase if every unblock source returns nothing.
+        var triedUnblockUpfront = false
+        if isKnownRestricted, allowsUnblock {
+            triedUnblockUpfront = true
+            if await resolveAndLoadUnblocked(
+                track,
+                generation: generation,
+                resumeAt: resumeAt
+            ) {
+                return
             }
+            guard generation == resolveGeneration else { return }
         }
 
         var data: SongURLData?
         do {
             data = try await MusicAPI.songURLRetrying(ids: [track.id], level: quality).first
-            if data?.url == nil, !isKnownNonVIPRestricted, quality != AudioQuality.standard.rawValue {
+            if data?.url == nil, !isKnownRestricted, quality != AudioQuality.standard.rawValue {
                 data = try await MusicAPI.songURLRetrying(ids: [track.id], level: AudioQuality.standard.rawValue).first
             }
         } catch {
-            guard generation == resolveGeneration else {
-                speculativeUnblockTask?.cancel()
-                return
-            }
+            guard generation == resolveGeneration else { return }
             if !(error is CancellationError) {
                 lastResolveFailure = error.localizedDescription
                 Self.resolveLog.error("Playback URL for \(track.id) failed: \(String(describing: error))")
@@ -952,7 +1021,6 @@ final class PlayerService: ObservableObject {
             // A download covers a request that died on the network. Anything
             // else goes on below: a cached copy, then third-party sources.
             if ConnectivityFailure.matches(error) {
-                speculativeUnblockTask?.cancel()
                 if let lease = await acquireOfflineLease(for: track, generation: generation, anyQuality: true) {
                     await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
                     return
@@ -966,10 +1034,7 @@ final class PlayerService: ObservableObject {
                 }
             }
         }
-        guard generation == resolveGeneration else {
-            speculativeUnblockTask?.cancel()
-            return
-        }
+        guard generation == resolveGeneration else { return }
 
         var resolvedURL: URL?
         if let urlString = data?.url {
@@ -984,28 +1049,19 @@ final class PlayerService: ObservableObject {
         // cached, so a cached copy of a trial song is the whole song.
         if resolvedURL == nil || data?.freeTrialInfo != nil, cacheEnabled,
            await loadFallbackCache(for: track, generation: generation, allowsUnblock: allowsUnblock, resumeAt: resumeAt) {
-            speculativeUnblockTask?.cancel()
             return
         }
-        guard generation == resolveGeneration else {
-            speculativeUnblockTask?.cancel()
-            return
-        }
+        guard generation == resolveGeneration else { return }
 
         // The service refused — try third-party sources (unblock-style).
-        if resolvedURL == nil || data?.freeTrialInfo != nil, allowsUnblock {
-            let precomputed = await speculativeUnblockTask?.value
-            guard generation == resolveGeneration else { return }
+        if !triedUnblockUpfront, resolvedURL == nil || data?.freeTrialInfo != nil, allowsUnblock {
             if await resolveAndLoadUnblocked(
                 track,
                 generation: generation,
-                resumeAt: resumeAt,
-                precomputedResolution: precomputed
+                resumeAt: resumeAt
             ) {
                 return
             }
-        } else {
-            speculativeUnblockTask?.cancel()
         }
         guard generation == resolveGeneration else { return }
 
@@ -1169,7 +1225,7 @@ final class PlayerService: ObservableObject {
             guard let cached = try await AudioCache.shared.fallbackEntry(
                 for: track.id,
                 allowsUnblock: allowsUnblock
-            ), !shouldUpgradeLegacyUnblockCache(cached) else { return false }
+            ), !shouldUpgradeLegacyUnblockCache(cached, for: track) else { return false }
             guard generation == resolveGeneration else { return true }
             let lease = await AudioCache.shared.retain(cached)
             guard generation == resolveGeneration else {
@@ -1212,8 +1268,8 @@ final class PlayerService: ObservableObject {
         // the spectrum and iOS equalizer, so local/cache/offline assets take the
         // same path as remote streams. Unsupported sources still play untouched.
         let trackLoadTimeout: TimeInterval = (remoteURL != nil && SettingsManager.shared.soundEffectPreset == .original)
-            ? 0.9
-            : 2.0
+            ? 0.45
+            : 1.5
         let assetTrack = await loadAudioTrack(from: asset, timeout: trackLoadTimeout)
         guard generation == resolveGeneration,
               resourceLoader.map({ pendingAudioResourceLoader === $0 }) ?? true else {
@@ -1227,7 +1283,7 @@ final class PlayerService: ObservableObject {
 
         let item = AVPlayerItem(asset: asset)
         if remoteURL != nil {
-            item.preferredForwardBufferDuration = 2.5
+            item.preferredForwardBufferDuration = 1.2
         }
         if let assetTrack,
            let mix = AudioSpectrum.shared.makeAudioMix(for: assetTrack) {
@@ -1272,6 +1328,28 @@ final class PlayerService: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.handleItemEnded()
+            }
+        }
+        if let old = failedToEndObserver {
+            NotificationCenter.default.removeObserver(old)
+        }
+        failedToEndObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
+        ) { [weak self] note in
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor in
+                guard let self else { return }
+                if let sourceID {
+                    self.handleUnblockItemFailure(track: track, generation: generation, sourceID: sourceID)
+                } else {
+                    self.handleItemFailure(
+                        track: track,
+                        generation: generation,
+                        remoteURL: remoteURL,
+                        durationMS: durationMS,
+                        error: error
+                    )
+                }
             }
         }
         let previousResourceLoader = audioResourceLoader
@@ -1319,6 +1397,9 @@ final class PlayerService: ObservableObject {
               currentUnblockSourceID == sourceID
         else { return }
 
+        let currentPosition = max(progress, livePlaybackTime)
+        let resumeAt = currentPosition > 2 ? currentPosition : 0
+        attemptedUnblockSources.insert(sourceID)
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         currentUnblockSourceID = nil
@@ -1334,11 +1415,13 @@ final class PlayerService: ObservableObject {
         }
 
         Task {
+            try? await AudioCache.shared.remove(trackID: track.id)
             await UnblockService.invalidateCache(trackID: track.id, sourceID: sourceID)
             let loaded = await resolveAndLoadUnblocked(
                 track,
                 generation: generation,
-                requiresActivePlayback: true
+                requiresActivePlayback: true,
+                resumeAt: resumeAt
             )
             guard isPlaying else { return }
             guard loaded else {
@@ -1518,10 +1601,11 @@ final class PlayerService: ObservableObject {
 
     private func updatePrefetch() {
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        guard isPlaying, !isBuffering, let current = currentTrack else {
+        guard isPlaying, let current = currentTrack else {
             queuePrefetcher.update(nil)
             urlWarmupTask?.cancel()
             urlWarmupTask = nil
+            urlWarmupSignature = ""
             return
         }
 
@@ -1530,52 +1614,72 @@ final class PlayerService: ObservableObject {
             queuePrefetcher.update(nil)
             urlWarmupTask?.cancel()
             urlWarmupTask = nil
+            urlWarmupSignature = ""
             return
         }
 
-        if SettingsManager.shared.enableAudioCache,
+        // Full audio cache prefetch only runs on unmetered Wi-Fi when the active
+        // track is not currently buffering.
+        if !isBuffering,
+           SettingsManager.shared.enableAudioCache,
            QueuePrefetcher.permits(network: networkState, lowPower: lowPower) {
-            urlWarmupTask?.cancel()
-            urlWarmupTask = nil
             let scope = offlineAccountScope
             let pending = Set(DownloadManager.shared.pendingJobs.filter { $0.accountScope == scope }.map(\.track.id))
             queuePrefetcher.update(.init(scope: scope, currentTrackID: current.id, tracks: upcoming,
                                          quality: SettingsManager.shared.audioQuality.rawValue,
                                          allowsUnblock: SettingsManager.shared.canResolveUnblockedTracks,
                                          pendingDownloadTrackIDs: pending))
-            return
+        } else {
+            queuePrefetcher.update(nil)
         }
 
-        // On cellular (5G/4G) or when audio cache is off, skip full audio downloads
-        // but still warm up streaming URLs for the next 2 tracks (~10-15 KB JSON)
-        // so track switches stay snappy without burning data.
-        queuePrefetcher.update(nil)
-        urlWarmupTask?.cancel()
-        urlWarmupTask = nil
-
+        // Always warm up streaming URLs for the next 3 restricted tracks on BOTH
+        // Wi-Fi and 5G/4G (~15 KB JSON total, zero audio bytes). Running this
+        // concurrently alongside Wi-Fi prefetch prevents slow switches when the
+        // listener skips ahead before large FLAC files finish caching, and does
+        // not cancel on brief buffering flickers.
         guard SettingsManager.shared.canResolveUnblockedTracks,
-              QueuePrefetcher.permitsURLWarmup(network: networkState, lowPower: lowPower)
-        else { return }
+              QueuePrefetcher.permitsURLWarmup(network: networkState, lowPower: lowPower) else {
+            urlWarmupTask?.cancel()
+            urlWarmupTask = nil
+            urlWarmupSignature = ""
+            return
+        }
 
         let warmupTargets = Array(upcoming.filter { track in
             track.id != current.id
                 && !DownloadManager.shared.isDownloaded(trackID: track.id)
-                && (AccountStore.shared.vipType == 0 && !track.isCloud && (track.fee == 1 || track.noCopyright))
-        }.prefix(2))
-        guard !warmupTargets.isEmpty else { return }
+                && isKnownRestrictedTrack(track)
+        }.prefix(3))
+        guard !warmupTargets.isEmpty else {
+            urlWarmupTask?.cancel()
+            urlWarmupTask = nil
+            urlWarmupSignature = ""
+            return
+        }
 
         let enabledSources = SettingsManager.shared.enabledAudioSourceIDs
         let context = SettingsManager.shared.currentAudioSourceContext()
         let strategy = SettingsManager.shared.unblockStrategy
+        let sourceKey = enabledSources.map(\.rawValue).sorted().joined(separator: ",")
+        let signature = "\(warmupTargets.map(\.id))|\(context.preferredQuality.rawValue)|\(strategy.rawValue)|\(sourceKey)"
+        guard signature != urlWarmupSignature || urlWarmupTask == nil else { return }
+
+        urlWarmupTask?.cancel()
+        urlWarmupSignature = signature
         urlWarmupTask = Task {
-            for track in warmupTargets {
-                guard !Task.isCancelled else { return }
-                await UnblockService.warmup(
-                    track,
-                    enabledSources: enabledSources,
-                    context: context,
-                    strategy: strategy
-                )
+            await withTaskGroup(of: Void.self) { group in
+                for track in warmupTargets {
+                    group.addTask {
+                        guard !Task.isCancelled else { return }
+                        await UnblockService.warmup(
+                            track,
+                            enabledSources: enabledSources,
+                            context: context,
+                            strategy: strategy
+                        )
+                    }
+                }
             }
         }
     }
@@ -1876,10 +1980,17 @@ final class PlayerService: ObservableObject {
         resolveGeneration += 1
         scrobbled = true
         pause()
+        urlWarmupTask?.cancel()
+        urlWarmupTask = nil
+        urlWarmupSignature = ""
         pendingAudioResourceLoader?.cancel()
         pendingAudioResourceLoader = nil
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
+        if let old = failedToEndObserver {
+            NotificationCenter.default.removeObserver(old)
+            failedToEndObserver = nil
+        }
         engine.replaceCurrentItem(with: nil)
         releaseCurrentPlaybackResources()
     }

@@ -19,7 +19,7 @@ struct KuwoAudioSourceProvider: AudioSourceProvider {
             from: searchURL,
             source: id,
             operation: "search",
-            timeoutInterval: 6
+            timeoutInterval: 3.5
         )
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let content = object["content"] as? [[String: Any]],
@@ -51,57 +51,41 @@ struct KuwoAudioSourceProvider: AudioSourceProvider {
         }
         .sorted { $0.score > $1.score }
 
-        let wantsHigh = context.preferredQuality.qualityRank >= AudioQuality.higher.qualityRank
+        let topCandidates = Array(candidates.prefix(4))
+        guard !topCandidates.isEmpty else { return nil }
 
-        for candidate in candidates.prefix(8) {
-            guard !Task.isCancelled else { return nil }
-            if wantsHigh,
-               let high = await resolveHighBitrate(rid: candidate.rid, durationMS: candidate.durationMS) {
-                return high
+        // Probe top candidates concurrently and reject both 11s voice placeholders
+        // (`/nf/resource/`) and disguised 60s VIP trial clips (~960 KB for 4m songs).
+        return await withTaskGroup(of: (Int, ResolvedAudioSource?).self) { group in
+            for (index, candidate) in topCandidates.enumerated() {
+                group.addTask {
+                    let resolved = await self.resolveFullStream(for: candidate, track: track)
+                    return (index, resolved)
+                }
             }
-            if let standard = await resolveStandard(rid: candidate.rid, durationMS: candidate.durationMS) {
-                return standard
+
+            var matches: [(Int, ResolvedAudioSource)] = []
+            for await (index, resolved) in group {
+                if let resolved {
+                    matches.append((index, resolved))
+                    if index == 0 {
+                        group.cancelAll()
+                        return resolved
+                    }
+                }
             }
+            return matches.min(by: { $0.0 < $1.0 })?.1
         }
-        return nil
     }
 
-    private func resolveHighBitrate(rid: String, durationMS: Int) async -> ResolvedAudioSource? {
-        let convertURL = "https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=\(rid)&br=320kmp3"
-        guard let body = try? await httpClient.data(
-            from: convertURL,
-            source: id,
-            operation: "resolve-stream-320",
-            userAgent: "okhttp/3.10.0",
-            timeoutInterval: 3.5
-        ) else { return nil }
-
-        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let code = object["code"] as? Int, code == 200,
-              let urlString = object["url"] as? String,
-              let url = URL(string: urlString),
-              !Self.isPlaceholder(url)
-        else { return nil }
-
-        return ResolvedAudioSource(
-            id: id,
-            displayName: displayName,
-            url: url,
-            qualityLevel: AudioQuality.exhigh.rawValue,
-            bitrateKbps: 320,
-            fileExtension: url.pathExtension.isEmpty ? "mp3" : url.pathExtension.lowercased(),
-            durationMS: durationMS
-        )
-    }
-
-    private func resolveStandard(rid: String, durationMS: Int) async -> ResolvedAudioSource? {
-        let convertURL = "https://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_\(rid)"
+    private func resolveFullStream(for candidate: Candidate, track: Track) async -> ResolvedAudioSource? {
+        let convertURL = "https://antiserver.kuwo.cn/anti.s?type=convert_url&format=mp3&response=url&rid=MUSIC_\(candidate.rid)"
         guard let body = try? await httpClient.data(
             from: convertURL,
             source: id,
             operation: "resolve-stream",
             userAgent: "okhttp/3.10.0",
-            timeoutInterval: 4.5
+            timeoutInterval: 3.0
         ) else { return nil }
 
         guard let text = String(data: body, encoding: .utf8),
@@ -110,6 +94,23 @@ struct KuwoAudioSourceProvider: AudioSourceProvider {
               !Self.isPlaceholder(url)
         else { return nil }
 
+        // Verify actual Content-Length via fast HEAD so Kuwo's 60-second VIP
+        // previews (e.g. ~961 KB for a 4-minute song) are rejected before playback.
+        let byteCount = await httpClient.headContentLength(
+            for: url,
+            source: id,
+            operation: "verify-size",
+            timeoutInterval: 2.5
+        )
+        if let byteCount {
+            guard byteCount != Self.placeholderByteCount,
+                  AudioSourceTrackMatcher.isAcceptableFileSize(
+                    trackDurationMS: track.durationMS,
+                    byteCount: byteCount
+                  )
+            else { return nil }
+        }
+
         return ResolvedAudioSource(
             id: id,
             displayName: displayName,
@@ -117,7 +118,8 @@ struct KuwoAudioSourceProvider: AudioSourceProvider {
             qualityLevel: AudioQuality.standard.rawValue,
             bitrateKbps: 128,
             fileExtension: url.pathExtension.isEmpty ? "mp3" : url.pathExtension.lowercased(),
-            durationMS: durationMS
+            byteCount: byteCount,
+            durationMS: candidate.durationMS
         )
     }
 
@@ -132,12 +134,7 @@ struct KuwoAudioSourceProvider: AudioSourceProvider {
     static let placeholderByteCount: Int64 = 181_521
 
     static func decodeHTMLEntities(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&nbsp;", with: " ")
+        AudioSourceTrackMatcher.decodeHTMLEntities(value)
     }
 
     private struct Candidate {
