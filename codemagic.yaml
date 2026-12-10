@@ -21,7 +21,13 @@ workflows:
           BUILD_NUMBER="$(git rev-list --count HEAD)"
           echo "Building $APP_NAME iOS $VERSION (build $BUILD_NUMBER)"
 
-          mkdir -p dist
+          # SwiftPM derives local package identity from the root directory name;
+          # KumoneIOSPackage expects package "kumone", whereas Codemagic checks out to "clone".
+          rm -rf /tmp/kumone /tmp/ios-dd /tmp/payload
+          cp -cR "$CM_BUILD_DIR" /tmp/kumone 2>/dev/null || cp -a "$CM_BUILD_DIR" /tmp/kumone
+          cd /tmp/kumone
+
+          mkdir -p "$CM_BUILD_DIR/dist"
           xcodebuild -workspace ios/KumoneIOS.xcworkspace \
             -scheme KumoneIOS \
             -configuration Release \
@@ -35,7 +41,6 @@ workflows:
             build
 
           APP="/tmp/ios-dd/Build/Products/Release-iphoneos/KumoneIOS.app"
-          rm -rf /tmp/payload
           mkdir -p /tmp/payload/Payload
           cp -R "$APP" /tmp/payload/Payload/
           (cd /tmp/payload && zip -qry "$CM_BUILD_DIR/dist/$APP_NAME-iOS-$VERSION.ipa" Payload)
@@ -52,11 +57,11 @@ workflows:
 
           BUILD_NUMBER="$BUILD_NUMBER" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
             bash Scripts/altstore-source.sh "$VERSION" \
-            "dist/$APP_NAME-iOS-$VERSION.ipa" /tmp/notes.md \
-            > dist/altstore.json
+            "$CM_BUILD_DIR/dist/$APP_NAME-iOS-$VERSION.ipa" /tmp/notes.md \
+            > "$CM_BUILD_DIR/dist/altstore.json"
 
-          ls -lh dist/
-          cat dist/altstore.json
+          ls -lh "$CM_BUILD_DIR/dist/"
+          cat "$CM_BUILD_DIR/dist/altstore.json"
     artifacts:
       - dist/*.ipa
       - dist/altstore.json
@@ -87,7 +92,11 @@ workflows:
           BUILD_NUMBER="$(git rev-list --count HEAD)"
           echo "Building $APP_NAME iOS $VERSION (build $BUILD_NUMBER)"
 
-          mkdir -p dist
+          rm -rf /tmp/kumone /tmp/ios-dd /tmp/payload
+          cp -cR "$CM_BUILD_DIR" /tmp/kumone 2>/dev/null || cp -a "$CM_BUILD_DIR" /tmp/kumone
+          cd /tmp/kumone
+
+          mkdir -p "$CM_BUILD_DIR/dist"
           xcodebuild -workspace ios/KumoneIOS.xcworkspace \
             -scheme KumoneIOS \
             -configuration Release \
@@ -101,7 +110,6 @@ workflows:
             build
 
           APP="/tmp/ios-dd/Build/Products/Release-iphoneos/KumoneIOS.app"
-          rm -rf /tmp/payload
           mkdir -p /tmp/payload/Payload
           cp -R "$APP" /tmp/payload/Payload/
           (cd /tmp/payload && zip -qry "$CM_BUILD_DIR/dist/$APP_NAME-iOS-$VERSION.ipa" Payload)
@@ -118,11 +126,11 @@ workflows:
 
           BUILD_NUMBER="$BUILD_NUMBER" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
             bash Scripts/altstore-source.sh "$VERSION" \
-            "dist/$APP_NAME-iOS-$VERSION.ipa" /tmp/notes.md \
-            > dist/altstore.json
+            "$CM_BUILD_DIR/dist/$APP_NAME-iOS-$VERSION.ipa" /tmp/notes.md \
+            > "$CM_BUILD_DIR/dist/altstore.json"
 
-          ls -lh dist/
-          cat dist/altstore.json
+          ls -lh "$CM_BUILD_DIR/dist/"
+          cat "$CM_BUILD_DIR/dist/altstore.json"
     artifacts:
       - dist/*.ipa
       - dist/altstore.json
