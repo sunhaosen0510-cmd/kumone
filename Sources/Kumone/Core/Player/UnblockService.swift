@@ -253,16 +253,19 @@ enum UnblockService {
             enabledSources: enabledSources,
             excluding: attemptedSources
         ) {
-            let cacheSufficient = strategy == .fastest
-                || cached.qualityRank >= targetRank
-                || (attemptedSources.isEmpty && await cache.isExhaustive(
+            if strategy == .fastest || cached.qualityRank >= targetRank {
+                return Resolution(source: cached, attemptedSources: [cached.id])
+            }
+            if attemptedSources.isEmpty {
+                let exhaustive = await cache.isExhaustive(
                     for: track.id,
                     preferredQuality: context.preferredQuality,
                     enabledSources: enabledSources,
                     strategy: strategy
-                ))
-            if cacheSufficient {
-                return Resolution(source: cached, attemptedSources: [cached.id])
+                )
+                if exhaustive {
+                    return Resolution(source: cached, attemptedSources: [cached.id])
+                }
             }
         }
 
@@ -426,14 +429,16 @@ enum UnblockService {
             excluding: []
         ) {
             let targetRank = min(context.preferredQuality.qualityRank, AudioQuality.lossless.qualityRank)
-            if strategy == .fastest
-                || cached.qualityRank >= targetRank
-                || await cache.isExhaustive(
-                    for: track.id,
-                    preferredQuality: context.preferredQuality,
-                    enabledSources: enabledSources,
-                    strategy: strategy
-                ) {
+            if strategy == .fastest || cached.qualityRank >= targetRank {
+                return
+            }
+            let exhaustive = await cache.isExhaustive(
+                for: track.id,
+                preferredQuality: context.preferredQuality,
+                enabledSources: enabledSources,
+                strategy: strategy
+            )
+            if exhaustive {
                 return
             }
         }
